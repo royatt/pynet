@@ -69,6 +69,34 @@ def test_etherip_encapsulation(base_frame):
     assert parsed_hdr.dst_ip == "192.168.1.2"
     assert restored == base_frame
 
+def test_pppoe_decapsulation_rejects_inconsistent_length(base_frame):
+    """RFC 2516: the length field must equal PPP protocol field + payload."""
+    encap = encapsulate_pppoe(base_frame, session_id=0x1234)
+
+    # Corrupt the 16-bit length field: on-wire header starts at offset 14,
+    # layout !BBHHH, so the length lives at 18:20.
+    corrupted = encap[:18] + b"\xff\xff" + encap[20:]
+    with pytest.raises(ValueError, match="length field"):
+        decapsulate_pppoe(corrupted)
+
+    # A truncated frame must be caught by the same validation.
+    with pytest.raises(ValueError, match="length field"):
+        decapsulate_pppoe(encap[:-5])
+
+def test_etherip_decapsulation_rejects_inconsistent_outer_ip(base_frame):
+    """The outer IPv4 header must describe exactly the frame it travels in."""
+    encap = encapsulate_etherip(base_frame, EtherIPHeader())
+
+    # Outer Ethernet is 14 bytes; the IPv4 total length field sits at 16:18.
+    corrupted_len = encap[:16] + b"\x00\x01" + encap[18:]
+    with pytest.raises(ValueError, match="total length"):
+        decapsulate_etherip(corrupted_len)
+
+    # The outer header must be a plain 20-byte IPv4 header (IHL=5, offset 14).
+    corrupted_ihl = encap[:14] + b"\x46" + encap[15:]
+    with pytest.raises(ValueError, match="IHL"):
+        decapsulate_etherip(corrupted_ihl)
+
 def test_full_pipeline_multi_encap(base_frame):
     pipeline = HeaderPipeline(
         vlan_tags=[VlanTag(vid=100)],
