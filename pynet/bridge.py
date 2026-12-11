@@ -51,12 +51,12 @@ class FirewallBridge:
         self._thread = None
         self._fw_client = None
 
-        self._cli_pid = None
+        self._cli_proc = None
         self._cli_ctl = None
         self._cli_data = None
         self._cli_tap = None
 
-        self._srv_pid = None
+        self._srv_proc = None
         self._srv_ctl = None
         self._srv_data = None
         self._srv_tap = None
@@ -71,7 +71,7 @@ class FirewallBridge:
         self._fw_client.connect()
 
         # 2. Spawn server endpoint
-        self._srv_pid, self._srv_ctl, self._srv_data, self._srv_tap = spawn_rootless_endpoint(
+        self._srv_proc, self._srv_ctl, self._srv_data, self._srv_tap = spawn_rootless_endpoint(
             name="tap_srv",
             ip=self.server_ip,
             mac=self.server_mac,
@@ -80,7 +80,7 @@ class FirewallBridge:
         )
 
         # 3. Spawn client endpoint
-        self._cli_pid, self._cli_ctl, self._cli_data, self._cli_tap = spawn_rootless_endpoint(
+        self._cli_proc, self._cli_ctl, self._cli_data, self._cli_tap = spawn_rootless_endpoint(
             name="tap_cli",
             ip=self.client_ip,
             mac=self.client_mac,
@@ -171,11 +171,14 @@ class FirewallBridge:
             self._fw_client.close()
             self._fw_client = None
 
-        for pid in [self._cli_pid, self._srv_pid]:
-            if pid:
+        for proc in [self._cli_proc, self._srv_proc]:
+            if proc is not None:
                 try:
-                    os.kill(pid, 9)
-                    os.waitpid(pid, 0)
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
                 except Exception:
                     pass
 

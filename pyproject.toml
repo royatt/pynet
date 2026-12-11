@@ -18,3 +18,8 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Any warning is a test failure: keeps fork/exec safety and API deprecations
+# from silently creeping back in.
+filterwarnings = [
+    "error",
+]
