@@ -66,6 +66,12 @@ def decapsulate_pppoe(frame_bytes: bytes) -> Tuple[PPPoEHeader, bytes]:
     ver_type, code, session_id, pppoe_len, ppp_proto = struct.unpack('!BBHHH', frame_bytes[14:22])
     ip_payload = frame_bytes[22:]
 
+    # RFC 2516: the length field covers the PPP protocol field + payload.
+    # A mismatch means a truncated, extended, or corrupted frame.
+    if pppoe_len != len(ip_payload) + 2:
+        raise ValueError(
+            f"PPPoE length field {pppoe_len} disagrees with frame payload ({len(ip_payload) + 2})")
+
     if ppp_proto == PPP_PROTO_IPV4:
         restored_ethertype = ETHERTYPE_IPV4
     elif ppp_proto == PPP_PROTO_IPV6:

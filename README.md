@@ -9,7 +9,7 @@
 - **Custom Header Pipeline**: Intercepts L2 Ethernet frames on the wire and encapsulates them with arbitrary layers before forwarding to `/tmp/firewall`:
   - 802.1Q VLAN tags (VID, PCP, DEI)
   - 802.1ad Q-in-Q (Outer Service VLAN + Inner Customer VLAN)
-  - PPPoE Session & Discovery (RFC 2516) + PPP Protocol (RFC 1661)
+  - PPPoE Session (RFC 2516) + PPP Protocol (RFC 1661)
   - EtherIP (RFC 3378 Ethernet-in-IPv4 tunneling)
 - **Minimal UNIX Socket Client**: Communicates with `/tmp/firewall`, checking the 1-byte verdict prefix (`0x01` = valid, `0x00` = invalid) and the echoed frame.
 - **Built-in Mock Firewall**: Includes a mock TCP conntracker for testing before running against your friend's real C ELF.
@@ -118,6 +118,7 @@ def test_full_session(tmp_path):
 │   ├── firewall_client.py  # Minimal UNIX socket client
 │   ├── mock_firewall.py    # Mock TCP conntracker daemon for /tmp/firewall
 │   ├── netns.py            # Unprivileged user/net namespace & TAP manager
+│   ├── _endpoint_child.py  # Fresh-interpreter child: namespace + TAP + endpoint sockets
 │   └── bridge.py           # Bi-directional packet bridge & stats
 └── tests/
     ├── test_headers.py

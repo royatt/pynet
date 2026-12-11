@@ -1,6 +1,6 @@
 """802.1Q and 802.1ad (Q-in-Q) VLAN encapsulation."""
 import struct
-from typing import Tuple
+from typing import List, Tuple
 from .ethernet import ETHERTYPE_VLAN, ETHERTYPE_QINQ
 
 class VlanTag:
@@ -35,7 +35,7 @@ class VlanTag:
         vid = tci & 0x0FFF
         return cls(vid=vid, pcp=pcp, dei=dei, tpid=tpid), data[4:]
 
-def apply_vlan_tags(frame_bytes: bytes, tags: list[VlanTag]) -> bytes:
+def apply_vlan_tags(frame_bytes: bytes, tags: List[VlanTag]) -> bytes:
     """Insert one or more VLAN tags into a standard Ethernet frame."""
     if len(frame_bytes) < 14:
         raise ValueError("Invalid Ethernet frame length")
@@ -49,7 +49,7 @@ def apply_vlan_tags(frame_bytes: bytes, tags: list[VlanTag]) -> bytes:
     rest = frame_bytes[12:]
     return dst_mac + src_mac + tag_bytes + rest
 
-def strip_vlan_tags(frame_bytes: bytes) -> Tuple[list[VlanTag], bytes]:
+def strip_vlan_tags(frame_bytes: bytes) -> Tuple[List[VlanTag], bytes]:
     """Parse and strip all outer VLAN tags from an Ethernet frame."""
     if len(frame_bytes) < 14:
         raise ValueError("Invalid Ethernet frame length")

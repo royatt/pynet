@@ -78,6 +78,14 @@ def decapsulate_etherip(tunnel_frame: bytes) -> Tuple[EtherIPHeader, bytes]:
         raise ValueError(f"Outer EtherType must be IPv4 (0x0800), got 0x{outer_ethertype:04x}")
 
     # Parse IP header
+    ihl = (tunnel_frame[14] & 0x0F) * 4
+    if ihl != 20:
+        raise ValueError(f"Outer IPv4 header must be 20 bytes (IHL=5), got {ihl}")
+    total_len = struct.unpack('!H', tunnel_frame[16:18])[0]
+    if total_len != len(tunnel_frame) - 14:
+        raise ValueError(
+            f"Outer IPv4 total length {total_len} disagrees with frame ({len(tunnel_frame) - 14})")
+
     ip_proto = tunnel_frame[23]
     if ip_proto != IPPROTO_ETHERIP:
         raise ValueError(f"Expected IP protocol 97 (EtherIP), got {ip_proto}")

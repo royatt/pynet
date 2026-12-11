@@ -1,6 +1,7 @@
 """Rootless network namespace and TAP interface management."""
 import os
 import sys
+import select
 import socket
 import struct
 import array
@@ -9,22 +10,71 @@ from typing import Tuple
 
 _CHILD_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_endpoint_child.py')
 
-def _recv_fd(sock: socket.socket) -> int:
-    """Receive an open file descriptor over a UNIX domain socket."""
-    fds = array.array('i')
-    msg, ancdata, flags, addr = sock.recvmsg(1, socket.CMSG_LEN(struct.calcsize('i')))
+# Generous bound for namespace setup + ip-tool configuration. A healthy child
+# finishes in well under a second, so this only fires on a genuinely stuck
+# setup (e.g. a hung `ip` command) instead of hanging CI forever.
+_SETUP_TIMEOUT = 15.0
+
+
+def _recv_fd(sock: socket.socket, timeout: float) -> int:
+    """Receive an open file descriptor over a UNIX domain socket, bounded by timeout."""
+    sock.settimeout(timeout)
+    try:
+        _msg, ancdata, _flags, _addr = sock.recvmsg(1, socket.CMSG_LEN(struct.calcsize('i')))
+    except socket.timeout:
+        raise TimeoutError(f"child did not hand over the TAP fd within {timeout}s")
+    finally:
+        sock.settimeout(None)
+
     for cmsg_level, cmsg_type, cmsg_data in ancdata:
         if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            fds = array.array('i')
             fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % struct.calcsize('i'))])
-    if not fds:
-        raise RuntimeError("Failed to receive file descriptor")
-    return fds[0]
+            if fds:
+                return fds[0]
+    raise RuntimeError("child closed the control socket during setup")
+
+
+def child_stderr_tail(proc: subprocess.Popen) -> str:
+    """
+    Best-effort, never-blocking read of whatever a child wrote to stderr.
+
+    Safe whether the child exited or is still running: select() guards the
+    read, so nothing here can block a hung or dead child.
+    """
+    if proc is None or proc.stderr is None:
+        return ""
+    try:
+        if select.select([proc.stderr], [], [], 0.0)[0]:
+            return os.read(proc.stderr.fileno(), 65536).decode(errors="replace").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def terminate_child(proc: subprocess.Popen) -> None:
+    """Kill a child, reap it, and close its captured stderr. Idempotent."""
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5.0)
+    except Exception:
+        pass
+    if proc.stderr is not None:
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+
 
 def spawn_rootless_endpoint(name: str,
                             ip: str,
                             mac: str,
                             peer_ip: str,
-                            peer_mac: str) -> Tuple[subprocess.Popen, socket.socket, socket.socket, int]:
+                            peer_mac: str,
+                            timeout: float = _SETUP_TIMEOUT) -> Tuple[subprocess.Popen, socket.socket, socket.socket, int]:
     """
     Spawns an unprivileged child process in its own user and network namespace.
     Configures a TAP interface with the given IP/MAC, static ARP entry for peer,
@@ -36,6 +86,10 @@ def spawn_rootless_endpoint(name: str,
     exactly what the DeprecationWarning emitted by os.fork() on Python
     >= 3.12 warns about. The control/data socketpair endpoints are inherited
     across the exec via subprocess pass_fds.
+
+    The child's stderr is captured on the Popen; read it via
+    :func:`child_stderr_tail` for diagnostics, and release it with
+    :func:`terminate_child`.
     """
     p_ctl, c_ctl = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     p_data, c_data = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -46,7 +100,8 @@ def spawn_rootless_endpoint(name: str,
         str(c_ctl.fileno()), str(c_data.fileno()),
     ]
     try:
-        proc = subprocess.Popen(argv, pass_fds=(c_ctl.fileno(), c_data.fileno()))
+        proc = subprocess.Popen(argv, pass_fds=(c_ctl.fileno(), c_data.fileno()),
+                                stderr=subprocess.PIPE)
     except BaseException:
         for s in (p_ctl, c_ctl, p_data, c_data):
             s.close()
@@ -57,19 +112,16 @@ def spawn_rootless_endpoint(name: str,
     c_data.close()
 
     try:
-        tap_fd = _recv_fd(p_ctl)
+        tap_fd = _recv_fd(p_ctl, timeout)
     except BaseException:
-        # Child died during setup: reap it and don't leak anything.
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5.0)
-        except Exception:
-            pass
+        # Child died or hung during setup: capture any error it wrote, kill it,
+        # and release everything we allocated.
+        detail = child_stderr_tail(proc)
+        terminate_child(proc)
         p_ctl.close()
         p_data.close()
+        if detail:
+            raise RuntimeError(f"endpoint setup failed (child stderr): {detail}") from None
         raise
 
     return proc, p_ctl, p_data, tap_fd

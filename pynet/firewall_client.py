@@ -1,6 +1,6 @@
 """Minimal UNIX domain socket client for communicating with the firewall ELF."""
-import socket
 import os
+import socket
 from typing import Tuple
 
 class FirewallClient:
@@ -8,6 +8,11 @@ class FirewallClient:
     Minimal UNIX socket client.
     Sends raw packet frames to the firewall and receives:
     [1-byte status (0x01 = valid, 0x00 = invalid)][echoed packet bytes].
+
+    Framing is exact, never timing-dependent: the stream is written with
+    sendall() and the reply is read to its known length (1 verdict byte +
+    the echoed packet), so partial writes and short reads cannot corrupt
+    the exchange.
     """
     def __init__(self, socket_path: str = "/tmp/firewall", sock_type: int = socket.SOCK_STREAM, timeout: float = 2.0):
         self.socket_path = socket_path
@@ -20,21 +25,29 @@ class FirewallClient:
         if self.sock is not None:
             return
 
-        if self.sock_type == socket.SOCK_STREAM:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.sock.settimeout(self.timeout)
-            self.sock.connect(self.socket_path)
-        elif self.sock_type == socket.SOCK_DGRAM:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            self.sock.settimeout(self.timeout)
-            # DGRAM client needs a temporary socket path to receive replies
-            self._local_dgram_path = f"/tmp/pynet_cli_{os.getpid()}_{id(self)}.sock"
-            if os.path.exists(self._local_dgram_path):
-                os.unlink(self._local_dgram_path)
-            self.sock.bind(self._local_dgram_path)
-            self.sock.connect(self.socket_path)
-        else:
-            raise ValueError(f"Unsupported socket type: {self.sock_type}")
+        try:
+            if self.sock_type == socket.SOCK_STREAM:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.settimeout(self.timeout)
+                self.sock.connect(self.socket_path)
+            elif self.sock_type == socket.SOCK_DGRAM:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self.sock.settimeout(self.timeout)
+                # DGRAM client needs a temporary socket path to receive replies
+                self._local_dgram_path = f"/tmp/pynet_cli_{os.getpid()}_{id(self)}.sock"
+                if os.path.exists(self._local_dgram_path):
+                    os.unlink(self._local_dgram_path)
+                self.sock.bind(self._local_dgram_path)
+                self.sock.connect(self.socket_path)
+            else:
+                raise ValueError(f"Unsupported socket type: {self.sock_type}")
+        except BaseException:
+            # Never leave a half-connected socket behind: a later send_packet()
+            # would otherwise silently reuse it.
+            if self.sock is not None:
+                self.sock.close()
+                self.sock = None
+            raise
 
     def send_packet(self, packet_bytes: bytes) -> Tuple[bool, bytes]:
         """
@@ -45,19 +58,39 @@ class FirewallClient:
         if self.sock is None:
             self.connect()
 
-        # Send packet
-        self.sock.send(packet_bytes)
+        expected = 1 + len(packet_bytes)
+        try:
+            if self.sock_type == socket.SOCK_STREAM:
+                self.sock.sendall(packet_bytes)
+                resp = self._recv_exact(expected)
+            else:
+                # DGRAM preserves message boundaries; one recv gets the whole reply.
+                self.sock.send(packet_bytes)
+                resp = self.sock.recv(65536)
+        except socket.timeout as e:
+            raise TimeoutError(
+                f"firewall {self.socket_path} timed out after {self.timeout}s") from e
+        except OSError as e:
+            raise ConnectionError(
+                f"firewall {self.socket_path} socket failure: {e}") from e
 
-        # Receive 1-byte verdict + echoed packet
-        # In SOCK_DGRAM or SOCK_STREAM, we read up to buffer size (e.g. 65536)
-        resp = self.sock.recv(65536)
         if not resp:
             raise ConnectionError("Firewall closed connection or empty response")
+        if len(resp) != expected:
+            raise ConnectionError(
+                f"short firewall response: got {len(resp)} bytes, expected {expected}")
 
-        verdict_byte = resp[0]
-        echoed_pkt = resp[1:]
-        is_valid = (verdict_byte == 0x01)
-        return is_valid, echoed_pkt
+        return resp[0] == 0x01, resp[1:]
+
+    def _recv_exact(self, n: int) -> bytes:
+        """Read exactly n bytes from the connected stream socket."""
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("Firewall closed connection mid-response")
+            buf += chunk
+        return bytes(buf)
 
     def close(self):
         if self.sock:

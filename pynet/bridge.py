@@ -1,17 +1,20 @@
 """Bi-directional packet bridge interfacing TAP endpoints with the firewall UNIX socket."""
 import os
-import sys
-import time
-import socket
 import select
+import socket
 import struct
 import threading
-from typing import Optional, Tuple, Callable
+from typing import Optional, Tuple
 from dataclasses import dataclass
 
-from .netns import spawn_rootless_endpoint
+from .netns import spawn_rootless_endpoint, terminate_child, child_stderr_tail
 from .headers.pipeline import HeaderPipeline
 from .firewall_client import FirewallClient
+
+# Generous bounds for events that are guaranteed to happen on a healthy setup;
+# they only fire on real failures, so tests never depend on fixed sleeps.
+_READY_TIMEOUT = 10.0
+_JOIN_TIMEOUT = 3.0
 
 @dataclass
 class BridgeStats:
@@ -50,6 +53,7 @@ class FirewallBridge:
         self._running = False
         self._thread = None
         self._fw_client = None
+        self._fatal_error: Optional[BaseException] = None
 
         self._cli_proc = None
         self._cli_ctl = None
@@ -61,58 +65,110 @@ class FirewallBridge:
         self._srv_data = None
         self._srv_tap = None
 
+    @property
+    def error(self) -> Optional[BaseException]:
+        """First fatal error seen by the bridge loop, if any."""
+        return self._fatal_error
+
     def start(self):
         """Spawns client/server endpoints and connects to the firewall."""
-        # 1. Connect to firewall socket
-        self._fw_client = FirewallClient(
-            socket_path=self.firewall_socket_path,
-            sock_type=self.firewall_sock_type
-        )
-        self._fw_client.connect()
+        try:
+            # 1. Connect to firewall socket
+            self._fw_client = FirewallClient(
+                socket_path=self.firewall_socket_path,
+                sock_type=self.firewall_sock_type
+            )
+            self._fw_client.connect()
 
-        # 2. Spawn server endpoint
-        self._srv_proc, self._srv_ctl, self._srv_data, self._srv_tap = spawn_rootless_endpoint(
-            name="tap_srv",
-            ip=self.server_ip,
-            mac=self.server_mac,
-            peer_ip=self.client_ip,
-            peer_mac=self.client_mac
-        )
+            # 2. Spawn server endpoint
+            self._srv_proc, self._srv_ctl, self._srv_data, self._srv_tap = spawn_rootless_endpoint(
+                name="tap_srv",
+                ip=self.server_ip,
+                mac=self.server_mac,
+                peer_ip=self.client_ip,
+                peer_mac=self.client_mac
+            )
 
-        # 3. Spawn client endpoint
-        self._cli_proc, self._cli_ctl, self._cli_data, self._cli_tap = spawn_rootless_endpoint(
-            name="tap_cli",
-            ip=self.client_ip,
-            mac=self.client_mac,
-            peer_ip=self.server_ip,
-            peer_mac=self.server_mac
-        )
+            # 3. Spawn client endpoint
+            self._cli_proc, self._cli_ctl, self._cli_data, self._cli_tap = spawn_rootless_endpoint(
+                name="tap_cli",
+                ip=self.client_ip,
+                mac=self.client_mac,
+                peer_ip=self.server_ip,
+                peer_mac=self.server_mac
+            )
 
-        # 4. Start bridge processing thread
-        self._running = True
-        self._thread = threading.Thread(target=self._bridge_loop, daemon=True)
-        self._thread.start()
+            # 4. Start bridge processing thread
+            self._running = True
+            self._thread = threading.Thread(target=self._bridge_loop, daemon=True)
+            self._thread.start()
+        except BaseException:
+            # A half-started bridge must never leak: tear everything down
+            # before re-raising (close() is idempotent and None-safe).
+            self.close()
+            raise
 
     def set_pipeline(self, pipeline: HeaderPipeline):
         """Update header encapsulation pipeline at runtime."""
         self.pipeline = pipeline
 
-    def start_session(self, port: int = 8080) -> Tuple[socket.socket, socket.socket]:
+    def start_session(self, port: int = 8080, timeout: float = _READY_TIMEOUT) -> Tuple[socket.socket, socket.socket]:
         """
-        Signals server and client to initialize a TCP session.
+        Signals server and client to initialize a TCP session and waits until
+        both endpoints confirm readiness (server listening, client connected).
         Returns:
             (client_stream, server_stream): standard Python stream sockets.
         """
+        if self._srv_ctl is None or self._cli_ctl is None:
+            raise RuntimeError("bridge not started")
+
         # Signal server to listen
         port_bytes = struct.pack('!H', port)
-        self._srv_ctl.sendall(b'S' + port_bytes)
-        self._srv_ctl.recv(1)  # wait for ready
+        try:
+            self._srv_ctl.sendall(b'S' + port_bytes)
+        except OSError as e:
+            raise ConnectionError(
+                f"cannot signal server endpoint ({self._child_diag(self._srv_proc)}): {e}") from e
+        self._wait_ready(self._srv_ctl, self._srv_proc, "server", timeout)
 
         # Signal client to connect
-        self._cli_ctl.sendall(b'C' + port_bytes)
-        self._cli_ctl.recv(1)  # wait for ready
+        try:
+            self._cli_ctl.sendall(b'C' + port_bytes)
+        except OSError as e:
+            raise ConnectionError(
+                f"cannot signal client endpoint ({self._child_diag(self._cli_proc)}): {e}") from e
+        self._wait_ready(self._cli_ctl, self._cli_proc, "client", timeout)
 
         return self._cli_data, self._srv_data
+
+    def _wait_ready(self, ctl: socket.socket, proc, who: str, timeout: float):
+        """Block until the child confirms readiness; fail loudly with diagnostics."""
+        ctl.settimeout(timeout)
+        try:
+            resp = ctl.recv(1)
+        except socket.timeout:
+            raise TimeoutError(
+                f"{who} endpoint not ready within {timeout}s "
+                f"({self._child_diag(proc)})") from None
+        except OSError as e:
+            raise ConnectionError(
+                f"{who} control socket failure ({self._child_diag(proc)}): {e}") from e
+        finally:
+            ctl.settimeout(None)
+
+        if resp != b'R':
+            detail = "child exited during setup" if not resp else f"unexpected byte {resp!r}"
+            raise ConnectionError(f"{who} endpoint not ready: {detail} ({self._child_diag(proc)})")
+
+    @staticmethod
+    def _child_diag(proc) -> str:
+        """Exit status plus whatever the child wrote to stderr (never blocks)."""
+        if proc is None:
+            return "no process"
+        status = proc.poll()
+        text = child_stderr_tail(proc)
+        out = f"exit={status}"
+        return out + (f" stderr: {text}" if text else "")
 
     def _process_packet(self, raw_pkt: bytes, src_tap: int, dst_tap: int, is_cli_to_srv: bool):
         """Encapsulate, send to firewall, inspect verdict, and forward if valid."""
@@ -152,49 +208,64 @@ class FirewallBridge:
                         pkt = os.read(self._srv_tap, 65536)
                         if pkt:
                             self._process_packet(pkt, self._srv_tap, self._cli_tap, is_cli_to_srv=False)
-            except Exception:
+            except Exception as e:
                 if not self._running:
                     break
+                # A broken bridge must fail the session loudly instead of
+                # spinning silently: record the error, kill the endpoints so
+                # session reads hit EOF immediately, and stop the loop.
+                self._fatal_error = e
+                self._kill_endpoints()
+                break
+
+    def _kill_endpoints(self):
+        for proc in (self._cli_proc, self._srv_proc):
+            if proc is not None:
+                terminate_child(proc)
 
     def inject_raw(self, wire_packet: bytes) -> Tuple[bool, bytes]:
         """Directly inject a raw packet frame into the firewall UNIX socket."""
+        if self._fw_client is None:
+            raise RuntimeError("bridge not started")
         return self._fw_client.send_packet(wire_packet)
 
     def close(self):
-        """Terminates processes and cleans up sockets and TAP descriptors."""
+        """Terminates processes and cleans up sockets and TAP descriptors. Idempotent."""
         self._running = False
         if self._thread:
-            self._thread.join(timeout=1.0)
+            # Every blocking point in the loop is bounded (~2s firewall
+            # timeout), so the thread always exits within this window; after
+            # it, closing fds underneath it is safe.
+            self._thread.join(timeout=_JOIN_TIMEOUT)
             self._thread = None
 
         if self._fw_client:
             self._fw_client.close()
             self._fw_client = None
 
-        for proc in [self._cli_proc, self._srv_proc]:
+        for attr in ("_cli_proc", "_srv_proc"):
+            proc = getattr(self, attr)
             if proc is not None:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+                terminate_child(proc)
+                setattr(self, attr, None)
 
-        for tap_fd in [self._cli_tap, self._srv_tap]:
-            if tap_fd is not None:
+        for attr in ("_cli_tap", "_srv_tap"):
+            fd = getattr(self, attr)
+            if fd is not None:
                 try:
-                    os.close(tap_fd)
-                except Exception:
+                    os.close(fd)
+                except OSError:
                     pass
+                setattr(self, attr, None)
 
-        for sock in [self._cli_ctl, self._cli_data, self._srv_ctl, self._srv_data]:
+        for attr in ("_cli_ctl", "_cli_data", "_srv_ctl", "_srv_data"):
+            sock = getattr(self, attr)
             if sock is not None:
                 try:
                     sock.close()
-                except Exception:
+                except OSError:
                     pass
+                setattr(self, attr, None)
 
     def __enter__(self):
         self.start()

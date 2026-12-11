@@ -45,6 +45,22 @@ def _send_fd(sock: socket.socket, fd: int):
     sock.sendmsg([b'F'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])
 
 
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """
+    Read exactly n bytes from the control stream.
+
+    A stream socket may split writes across recv() calls arbitrarily, so
+    fixed-size reads must loop to their exact length or parsing breaks.
+    """
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("control socket closed by parent")
+        buf += chunk
+    return bytes(buf)
+
+
 def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
          ctl: socket.socket, data: socket.socket):
     """Namespace/TAP setup followed by the client/server endpoint protocol."""
@@ -83,16 +99,16 @@ def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
     os.close(tun)
 
     # Wait for instruction from parent: 'S' (server), 'C' (client), or 'E' (exit)
-    cmd = ctl.recv(1)
+    cmd = _recv_exact(ctl, 1)
     if cmd == b'S':
         # Run Server socket on ip:port
-        port_bytes = ctl.recv(2)
+        port_bytes = _recv_exact(ctl, 2)
         port = struct.unpack('!H', port_bytes)[0]
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((ip, port))
         srv.listen(1)
-        ctl.sendall(b'R')  # Ready
+        ctl.sendall(b'R')  # Ready: listening; the client may connect now
 
         conn, _ = srv.accept()
         # Bidirectional bridge between data channel and conn
@@ -113,11 +129,11 @@ def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
 
     elif cmd == b'C':
         # Run Client socket connecting to peer_ip:port
-        port_bytes = ctl.recv(2)
+        port_bytes = _recv_exact(ctl, 2)
         port = struct.unpack('!H', port_bytes)[0]
-        ctl.sendall(b'R')  # Ready
         cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         cli.connect((peer_ip, port))
+        ctl.sendall(b'R')  # Ready: only signal once the session actually exists
 
         while True:
             r, _, _ = select.select([data, cli], [], [])
