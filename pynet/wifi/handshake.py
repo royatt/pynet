@@ -1,4 +1,4 @@
-"""WPA2 4-way handshake EAPOL-Key frame builders (messages 1-4).
+"""WPA2 4-way handshake EAPOL-Key frame builders and verification.
 
 These are pure builders: they take already-derived key material (KCK/KEK)
 and nonces and return complete EAPOL frame bytes.  The AP/STA state
@@ -22,8 +22,10 @@ the M4 builder in wpa.c), with these defaults for WPA2-PSK-CCMP:
 
 The MIC is HMAC-SHA1(KCK, frame-with-zeroed-MIC)[:16]; pass ``kck=None``
 to emit a zero MIC field (used by the golden-layout tests, which verify
-the MIC separately against an independent reference).
+the MIC separately against an independent reference).  Verification uses
+:func:`verify_mic`.
 """
+import hmac
 from typing import Optional
 
 from .crypto import aes_key_wrap, eapol_key_mic
@@ -156,3 +158,30 @@ def build_m4(kck: Optional[bytes], replay_counter: bytes,
         EAPOL_KEY_TYPE_RSN, key_info, key_length, replay_counter,
         b"\x00" * 32, key_data=b"", version=version)
     return _finish(bytearray(frame), kck)
+
+
+def replay_counter_bytes(value: int) -> bytes:
+    """Serialize a replay counter as the 8-octet big-endian wire field.
+
+    hostap treats the counter as a BE64 integer; the state machines own
+    the numbering (M1 = 0, M3 = 1, ...) and pass the encoded form to the
+    builders.
+    """
+    if not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("replay counter out of 64-bit range")
+    return value.to_bytes(8, "big")
+
+
+def verify_mic(kck: bytes, frame: bytes) -> bool:
+    """Check an EAPOL-Key frame's MIC field against ``kck``.
+
+    The MIC is recomputed over the frame with the 16-octet MIC field
+    zeroed (hostap hashes an ``os_zalloc``-ed buffer) and compared in
+    constant time.  Returns False for frames too short to carry a MIC;
+    raises on an empty KCK (see :func:`pynet.wifi.crypto.eapol_key_mic`).
+    """
+    if len(frame) < _MIC_OFFSET + 16:
+        return False
+    mic = frame[_MIC_OFFSET:_MIC_OFFSET + 16]
+    zeroed = frame[:_MIC_OFFSET] + b"\x00" * 16 + frame[_MIC_OFFSET + 16:]
+    return hmac.compare_digest(mic, eapol_key_mic(kck, zeroed, 16))

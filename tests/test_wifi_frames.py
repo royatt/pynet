@@ -320,9 +320,12 @@ def test_llc_snap_wrap_unwrap():
     assert unwrap_eapol_80211(b"not-eapol-payload") is None
 
 
-def test_eapol_data_frame_addr_order_to_ds():
+def test_eapol_data_frame_addr_order_to_sta():
     eapol = b"\x02\x03\x00\x5f" + bytes(95)
-    frame = eapol_data_frame(AP, STA, eapol, to_ds=True, seq=4)
+    frame = eapol_data_frame(AP, STA, eapol, to_sta=True, seq=4)
+    fc = struct.unpack_from("<H", frame, 0)[0]
+    # AP -> STA leaves the DS: FromDS set, ToDS clear
+    assert fc & 0x0200 and not fc & 0x0100
     hdr = Dot11Header.parse(frame)
     assert hdr.addr1 == STA and hdr.addr2 == AP and hdr.addr3 == AP
     assert hdr.seq == 4
@@ -331,7 +334,10 @@ def test_eapol_data_frame_addr_order_to_ds():
 
 def test_eapol_data_frame_addr_order_to_ap():
     eapol = b"\x02\x03\x00\x5f" + bytes(95)
-    frame = eapol_data_frame(AP, STA, eapol, to_ds=False, seq=5)
+    frame = eapol_data_frame(AP, STA, eapol, to_sta=False, seq=5)
+    fc = struct.unpack_from("<H", frame, 0)[0]
+    # STA -> AP enters the DS: ToDS set, FromDS clear
+    assert fc & 0x0100 and not fc & 0x0200
     hdr = Dot11Header.parse(frame)
     assert hdr.addr1 == AP and hdr.addr2 == STA and hdr.addr3 == AP
     assert unwrap_eapol_80211(frame[hdr.body_offset:]) == eapol

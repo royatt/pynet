@@ -492,17 +492,24 @@ def unwrap_eapol_80211(payload: bytes) -> Optional[bytes]:
 
 
 def eapol_data_frame(ap_addr: bytes, sta_addr: bytes, eapol_frame: bytes,
-                     to_ds: bool, seq: int = 0, duration: int = 0,
+                     to_sta: bool, seq: int = 0, duration: int = 0,
                      qos_ctl: Optional[int] = None) -> bytes:
-    """Wrap an EAPOL frame in a plain or QoS 802.11 data frame."""
-    addr1, addr2, addr3 = _eapol_addr_order(ap_addr, sta_addr, to_ds)
+    """Wrap an EAPOL frame in a plain or QoS 802.11 data frame.
+
+    ``to_sta=True`` selects the AP -> STA direction (FromDS=1, ToDS=0,
+    A1=DA=STA); ``to_sta=False`` selects STA -> AP (ToDS=1, FromDS=0,
+    A1=BSSID).  The DS bits always follow the direction, never the other
+    way around.
+    """
+    addr1, addr2, addr3 = _eapol_addr_order(ap_addr, sta_addr, to_sta)
     return build_data_frame(addr1, addr2, addr3, wrap_eapol_80211(eapol_frame),
-                            seq=seq, duration=duration, to_ds=to_ds,
-                            from_ds=not to_ds, qos_ctl=qos_ctl)
+                            seq=seq, duration=duration, to_ds=not to_sta,
+                            from_ds=to_sta, qos_ctl=qos_ctl)
 
 
-def _eapol_addr_order(ap_addr: bytes, sta_addr: bytes, to_ds: bool) -> Tuple[bytes, bytes, bytes]:
-    if to_ds:
+def _eapol_addr_order(ap_addr: bytes, sta_addr: bytes,
+                      to_sta: bool) -> Tuple[bytes, bytes, bytes]:
+    if to_sta:
         # AP -> STA: A1 = DA (STA), A2 = BSSID (AP), A3 = BSSID
         return sta_addr, ap_addr, ap_addr
     # STA -> AP: A1 = BSSID, A2 = SA (STA), A3 = BSSID

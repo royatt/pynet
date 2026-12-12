@@ -1,0 +1,525 @@
+"""Mock WPA2-PSK access point for rootless Wi-Fi bridge testing.
+
+The AP speaks real 802.11 management and EAPOL-Key frames over a
+length-prefixed air link (:mod:`pynet.wifi.role`) and drives the full
+WPA2-PSK 4-way handshake with hostap-compatible key material and frame
+layout: beacon/probe responses carry the RSN IE, association is gated on
+authentication + SSID + a PSK/CCMP RSN IE, and the 4-way handshake
+verifies every MIC (and replay counter) before installing keys.
+
+Lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`: ``start()``
+binds and listens synchronously (the socket path is live before ``start()``
+returns), a daemon thread runs a selectors loop, ``stop()`` is idempotent,
+and the first fatal loop error is recorded on :attr:`error` instead of
+dying silently.  A pre-connected socket (``socketpair`` end) can be passed
+via ``sock=`` for in-process e2e tests; otherwise ``socket_path=`` makes
+the AP a server that accepts one STA link per connection.
+"""
+import os
+import selectors
+import socket
+import threading
+import time
+from typing import Dict, Optional, Tuple
+
+from .frames import (
+    AKM_PSK,
+    CIPHER_CCMP,
+    CIPHER_TKIP,
+    Dot11Header,
+    EID_RSN,
+    EAPOL_TYPE_KEY,
+    FTYPE_MGMT,
+    STYPE_ASSOC_REQ,
+    STYPE_ASSOC_RESP,
+    STYPE_AUTH,
+    STYPE_BEACON,
+    STYPE_DEAUTH,
+    STYPE_DISASSOC,
+    STYPE_PROBE_REQ,
+    STYPE_PROBE_RESP,
+    build_association_response,
+    build_authentication,
+    build_beacon,
+    build_deauth,
+    build_disassoc,
+    build_ie,
+    eapol_data_frame,
+    find_ie,
+    is_mgmt,
+    parse_ies,
+    parse_authentication,
+    parse_association_request,
+    parse_deauth,
+    parse_eapol_header,
+    parse_key_body,
+    unwrap_eapol_80211,
+)
+from .handshake import build_m1, build_m3, replay_counter_bytes, verify_mic
+from .keys import build_rsn_ie, derive_gtk, derive_pmk, derive_ptk, parse_rsn_ie
+from .role import BROADCAST_ADDR, AirSocket, ConnectionClosed, StaSession, random_mac
+
+# 802.11 status codes used by the mock (hostap uses finer-grained ones;
+# the mock only needs "accepted" vs "rejected").
+_STATUS_SUCCESS = 0
+_STATUS_REJECT = 1
+
+# Deauth reasons
+_REASON_MIC_FAILURE = 2
+_REASON_CLASS2_FRAME = 3
+
+_SELECT_TIMEOUT = 0.05
+_JOIN_TIMEOUT = 3.0
+
+
+class _DropLink(Exception):
+    """Internal signal: close this station link after the current frame."""
+
+
+class MockAP:
+    """Mock WPA2-PSK-CCMP access point."""
+
+    def __init__(self,
+                 ssid: bytes = b"pynet-mock",
+                 passphrase: str = "pynet-pass",
+                 bssid: Optional[bytes] = None,
+                 socket_path: Optional[str] = None,
+                 sock: Optional[socket.socket] = None,
+                 beacon_interval: float = 0.1,
+                 group_cipher: bytes = CIPHER_TKIP,
+                 pairwise: Tuple[bytes, ...] = (CIPHER_CCMP,),
+                 akms: Tuple[bytes, ...] = (AKM_PSK,),
+                 capability: int = 0,
+                 key_index: int = 0,
+                 gtk: Optional[bytes] = None,
+                 gmk: Optional[bytes] = None,
+                 gnonce: Optional[bytes] = None,
+                 time_bytes: Optional[bytes] = None,
+                 random_bytes: Optional[bytes] = None,
+                 rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96),
+                 ds_params: int = 6):
+        if (socket_path is None) == (sock is None):
+            raise ValueError("provide exactly one of socket_path or sock")
+        if len(ssid) > 32:
+            raise ValueError("SSID longer than 32 octets")
+        if bssid is not None and len(bssid) != 6:
+            raise ValueError("BSSID must be 6 octets")
+        self.ssid = ssid
+        self.passphrase = passphrase
+        self.bssid = bssid if bssid is not None else random_mac()
+        self.socket_path = socket_path
+        self.beacon_interval = beacon_interval
+        self.rsn_ie = build_rsn_ie(group_cipher, pairwise, akms, capability)
+        self.key_index = key_index
+        self._sock_arg = sock
+        self._gtk_override = gtk
+        self._gmk = gmk
+        self._gnonce = gnonce
+        self._time_bytes = time_bytes
+        self._random_bytes = random_bytes
+        self._rates = rates
+        self._ds_params = ds_params
+
+        self.running = False
+        self.error: Optional[BaseException] = None
+        self._lock = threading.Lock()
+        self._links: Dict[AirSocket, StaSession] = {}
+        self._listen_sock: Optional[socket.socket] = None
+        self._fixed_link: Optional[AirSocket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._tx_seq = 0
+        self._next_aid = 1
+        self._next_beacon = 0.0
+
+        # stats
+        self.beacons_sent = 0
+        self.auth_frames = 0
+        self.assoc_frames = 0
+        self.assoc_rejected = 0
+        self.eapol_frames = 0
+        self.mic_failures = 0
+        self.replay_failures = 0
+        self.unexpected_eapol = 0
+        self.data_dropped = 0
+        self.malformed_frames = 0
+        self.handshakes_completed = 0
+
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self):
+        """Bind/listen (path mode) and start the loop thread."""
+        try:
+            if self._sock_arg is not None:
+                self._fixed_link = AirSocket(self._sock_arg)
+                with self._lock:
+                    self._links[self._fixed_link] = StaSession()
+            else:
+                if os.path.exists(self.socket_path):
+                    try:
+                        os.unlink(self.socket_path)
+                    except OSError:
+                        pass
+                listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                listen.bind(self.socket_path)
+                listen.listen(5)
+                listen.setblocking(False)
+                self._listen_sock = listen
+            self.running = True
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._shutdown_sockets()
+            raise
+
+    def stop(self):
+        """Stop the loop and release sockets/path.  Idempotent."""
+        self.running = False
+        if self._thread is not None:
+            self._thread.join(timeout=_JOIN_TIMEOUT)
+            self._thread = None
+        self._shutdown_sockets()
+        if self.socket_path is not None and os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+
+    def _shutdown_sockets(self):
+        with self._lock:
+            links = list(self._links)
+            self._links.clear()
+        for link in links:
+            link.close()
+        if self._fixed_link is not None:
+            self._fixed_link.close()
+            self._fixed_link = None
+        if self._listen_sock is not None:
+            try:
+                self._listen_sock.close()
+            except OSError:
+                pass
+            self._listen_sock = None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
+
+    # ------------------------------------------------------------------
+    # introspection
+    # ------------------------------------------------------------------
+
+    def session_info(self, sta_addr: bytes) -> Optional[dict]:
+        """Snapshot of the session for ``sta_addr``, or None."""
+        with self._lock:
+            for session in self._links.values():
+                if session.sta_addr == sta_addr:
+                    return session.snapshot()
+        return None
+
+    def _record_error(self, exc: BaseException):
+        with self._lock:
+            if self.error is None:
+                self.error = exc
+
+    # ------------------------------------------------------------------
+    # event loop
+    # ------------------------------------------------------------------
+
+    def _run(self):
+        sel = selectors.DefaultSelector()
+        try:
+            if self._listen_sock is not None:
+                sel.register(self._listen_sock, selectors.EVENT_READ, "listen")
+            elif self._fixed_link is not None:
+                sel.register(self._fixed_link.sock, selectors.EVENT_READ,
+                             self._fixed_link)
+            self._next_beacon = time.monotonic()
+            while self.running:
+                for key, _events in sel.select(timeout=_SELECT_TIMEOUT):
+                    if key.data == "listen":
+                        self._accept(sel)
+                    else:
+                        link = key.data
+                        if link not in self._links:
+                            continue
+                        if not self._handle_link(link):
+                            try:
+                                sel.unregister(link.sock)
+                            except (KeyError, ValueError):
+                                pass
+                            link.close()
+                            with self._lock:
+                                self._links.pop(link, None)
+                self._beacon_tick()
+        except Exception as exc:  # the loop must fail loudly, not silently
+            if self.running:
+                self._record_error(exc)
+        finally:
+            sel.close()
+
+    def _accept(self, sel):
+        try:
+            conn, _ = self._listen_sock.accept()
+        except OSError:
+            return  # would block or closing listener
+        conn.setblocking(False)
+        link = AirSocket(conn)
+        with self._lock:
+            self._links[link] = StaSession()
+        sel.register(link.sock, selectors.EVENT_READ, link)
+
+    def _beacon_tick(self):
+        now = time.monotonic()
+        if now < self._next_beacon:
+            return
+        self._next_beacon = now + self.beacon_interval
+        with self._lock:
+            targets = list(self._links.items())
+        for link, session in targets:
+            if session.associated:
+                continue
+            dest = session.sta_addr if session.sta_addr else BROADCAST_ADDR
+            try:
+                link.send(self._beacon_frame(dest))
+                self.beacons_sent += 1
+            except OSError:
+                pass
+
+    def _beacon_frame(self, dest: bytes) -> bytes:
+        body = build_beacon(
+            self.bssid, self.ssid,
+            timestamp=int(time.monotonic() * 1_000_000) & 0xFFFFFFFFFFFFFFFF,
+            beacon_int=100, capability=0x0011, rates=self._rates,
+            ds_params=self._ds_params,
+            extra_ies=((EID_RSN, self.rsn_ie[2:]),))
+        fc = FTYPE_MGMT | STYPE_BEACON
+        seq = self._next_seq()
+        return Dot11Header(fc, 0, dest, self.bssid, self.bssid,
+                           (seq << 4) & 0xFFF0).pack() + body
+
+    def _next_seq(self) -> int:
+        self._tx_seq = (self._tx_seq + 1) & 0xFFF
+        return self._tx_seq
+
+    # ------------------------------------------------------------------
+    # frame dispatch
+    # ------------------------------------------------------------------
+
+    def _handle_link(self, link: AirSocket) -> bool:
+        """Process one poll round; False drops (and closes) the link."""
+        session = self._links.get(link)
+        if session is None:
+            return True
+        try:
+            frames = link.poll_frames(timeout=0.0)
+        except ConnectionClosed:
+            return False
+        except OSError as exc:
+            self._record_error(exc)
+            return False
+        for frame in frames:
+            try:
+                self._handle_frame(link, session, frame)
+            except _DropLink:
+                return False
+            except ValueError:
+                self.malformed_frames += 1
+            except OSError as exc:
+                self._record_error(exc)
+                return False
+        return True
+
+    def _handle_frame(self, link: AirSocket, session: StaSession,
+                      frame: bytes):
+        if len(frame) < 24:
+            raise ValueError("frame too short")
+        fc = int.from_bytes(frame[0:2], "little")
+        hdr = Dot11Header.parse(frame)
+        if not session.sta_addr:
+            session.sta_addr = hdr.addr2
+        body = frame[hdr.body_offset:]
+        if is_mgmt(fc):
+            subtype = fc & 0x00F0
+            if subtype == STYPE_AUTH:
+                self._handle_auth(link, session, body)
+            elif subtype == STYPE_ASSOC_REQ:
+                self._handle_assoc(link, session, body)
+            elif subtype == STYPE_DEAUTH:
+                self._handle_deauth(link, session, body, deauth=True)
+            elif subtype == STYPE_DISASSOC:
+                self._handle_deauth(link, session, body, deauth=False)
+            elif subtype == STYPE_PROBE_REQ:
+                self._handle_probe(link, session, body)
+            else:
+                self.malformed_frames += 1
+        else:
+            # Data frames carry EAPOL during the handshake; anything else
+            # is user traffic (the CCMP data path lands in Phase 3).
+            eapol = unwrap_eapol_80211(body)
+            if eapol is None:
+                self.data_dropped += 1
+            else:
+                self._handle_eapol(link, session, eapol)
+
+    def _send_mgmt(self, link: AirSocket, session: StaSession,
+                   subtype: int, body: bytes):
+        fc = FTYPE_MGMT | subtype
+        a1 = session.sta_addr or BROADCAST_ADDR
+        seq = self._next_seq()
+        frame = Dot11Header(fc, 0, a1, self.bssid, self.bssid,
+                            (seq << 4) & 0xFFF0).pack() + body
+        link.send(frame)
+
+    def _handle_auth(self, link: AirSocket, session: StaSession, body: bytes):
+        self.auth_frames += 1
+        parsed = parse_authentication(body)
+        alg = parsed["auth_alg"]
+        if alg not in (0, 3):  # open system / legacy shared key only
+            self._send_mgmt(link, session, STYPE_AUTH,
+                            build_authentication(alg, parsed["transaction"],
+                                                 _STATUS_REJECT))
+            return
+        session.authenticated = True
+        self._send_mgmt(link, session, STYPE_AUTH,
+                        build_authentication(alg, parsed["transaction"],
+                                             _STATUS_SUCCESS))
+
+    def _handle_probe(self, link: AirSocket, session: StaSession,
+                      body: bytes):
+        ssid = find_ie(parse_ies(body), 0)
+        if ssid is not None and ssid != self.ssid:
+            return  # not for us
+        self._send_mgmt(link, session, STYPE_PROBE_RESP,
+                        build_beacon(self.bssid, self.ssid,
+                                     timestamp=int(time.monotonic() * 1_000_000),
+                                     beacon_int=100, capability=0x0011,
+                                     rates=self._rates, ds_params=self._ds_params,
+                                     extra_ies=((EID_RSN, self.rsn_ie[2:]),)))
+
+    def _handle_assoc(self, link: AirSocket, session: StaSession,
+                      body: bytes):
+        self.assoc_frames += 1
+        if not session.authenticated:
+            # Unsolicited association: hostap tears the station down.
+            self._send_mgmt(link, session, STYPE_DEAUTH,
+                            build_deauth(_REASON_CLASS2_FRAME))
+            raise _DropLink
+        parsed = parse_association_request(body)
+        rsn_payload = find_ie(parsed["ies"], EID_RSN)
+        reject = (parsed["ssid"] != self.ssid or rsn_payload is None)
+        if not reject:
+            try:
+                rsn = parse_rsn_ie(rsn_payload)
+                reject = (AKM_PSK not in rsn["akms"]
+                          or CIPHER_CCMP not in rsn["pairwise"])
+            except ValueError:
+                reject = True
+        if reject:
+            self.assoc_rejected += 1
+            self._send_mgmt(link, session, STYPE_ASSOC_RESP,
+                            build_association_response(status=_STATUS_REJECT,
+                                                       aid=0, rates=self._rates))
+            return
+        session.aid = self._next_aid
+        self._next_aid += 1
+        session.associated = True
+        session.rsn_ie = build_ie(EID_RSN, rsn_payload)
+        session.pmk = derive_pmk(self.passphrase, self.ssid)
+        session.anonce = os.urandom(32)
+        session.gmk = self._gmk if self._gmk is not None else os.urandom(16)
+        session.gnonce = (self._gnonce if self._gnonce is not None
+                          else os.urandom(32))
+        if self._gtk_override is not None:
+            session.gtk = self._gtk_override
+        else:
+            session.gtk = derive_gtk(session.gmk, self.bssid, session.gnonce,
+                                     16, self._time_bytes, self._random_bytes)
+        self._send_mgmt(link, session, STYPE_ASSOC_RESP,
+                        build_association_response(status=_STATUS_SUCCESS,
+                                                   aid=session.aid,
+                                                   rates=self._rates))
+        # M1 carries replay counter 0; the counter then advances to 1 for M3.
+        session.expect = "m2"
+        session.replay = 0
+        self._send_eapol(link, session,
+                         build_m1(session.anonce, replay_counter_bytes(0)))
+        session.replay = 1
+
+    def _handle_deauth(self, link: AirSocket, session: StaSession,
+                       body: bytes, deauth: bool):
+        reason = parse_deauth(body)["reason_code"]
+        self._send_mgmt(link, session,
+                        STYPE_DEAUTH if deauth else STYPE_DISASSOC,
+                        build_deauth(reason) if deauth
+                        else build_disassoc(reason))
+        raise _DropLink
+
+    def _handle_eapol(self, link: AirSocket, session: StaSession,
+                      eapol: bytes):
+        self.eapol_frames += 1
+        version, pkt_type, _ = parse_eapol_header(eapol)
+        if version != 2 or pkt_type != EAPOL_TYPE_KEY:
+            self.unexpected_eapol += 1
+            return
+        kb = parse_key_body(eapol[4:])
+        if session.expect == "m2":
+            self._handshake_m2(link, session, eapol, kb)
+        elif session.expect == "m4":
+            self._handshake_m4(link, session, eapol, kb)
+        else:
+            self.unexpected_eapol += 1
+
+    def _handshake_m2(self, link: AirSocket, session: StaSession,
+                      eapol: bytes, kb: dict):
+        rc = int.from_bytes(kb["replay_counter"], "big")
+        if rc != 0 or not session.anonce:
+            self.replay_failures += 1
+            self._teardown(link, session, _REASON_MIC_FAILURE)
+            return
+        kck, kek, tk = derive_ptk(session.pmk, self.bssid, session.sta_addr,
+                                  session.anonce, kb["nonce"])
+        if not verify_mic(kck, eapol):
+            self.mic_failures += 1
+            self._teardown(link, session, _REASON_MIC_FAILURE)
+            return
+        session.snonce = kb["nonce"]
+        session.kck, session.kek, session.tk = kck, kek, tk
+        m3 = build_m3(kck, kek, session.anonce,
+                      replay_counter_bytes(session.replay), self.rsn_ie,
+                      session.gtk, key_index=self.key_index)
+        session.expect = "m4"
+        self._send_eapol(link, session, m3)
+        session.replay = 2
+
+    def _handshake_m4(self, link: AirSocket, session: StaSession,
+                      eapol: bytes, kb: dict):
+        rc = int.from_bytes(kb["replay_counter"], "big")
+        if rc != 1:
+            self.replay_failures += 1
+            self._teardown(link, session, _REASON_MIC_FAILURE)
+            return
+        if not verify_mic(session.kck, eapol):
+            self.mic_failures += 1
+            self._teardown(link, session, _REASON_MIC_FAILURE)
+            return
+        session.secured = True
+        session.expect = None
+        self.handshakes_completed += 1
+
+    def _send_eapol(self, link: AirSocket, session: StaSession,
+                    eapol: bytes):
+        link.send(eapol_data_frame(self.bssid, session.sta_addr, eapol,
+                                   to_sta=True, seq=self._next_seq()))
+
+    def _teardown(self, link: AirSocket, session: StaSession, reason: int):
+        try:
+            self._send_mgmt(link, session, STYPE_DEAUTH,
+                            build_deauth(reason))
+        except OSError:
+            pass
+        raise _DropLink

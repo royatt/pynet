@@ -1,13 +1,17 @@
-"""Wi-Fi mock toolkit: 802.11 frames, WPA2 crypto, and handshake builders.
+"""Wi-Fi mock toolkit: 802.11 frames, WPA2 crypto, handshake, AP/STA roles.
 
-Phase 1 exposes the protocol codec and crypto core; the AP/STA role state
-machines and air frontend arrive in later phases.
+Phase 1 exposed the protocol codec and crypto core; Phase 2 adds the air
+frontend (:mod:`pynet.wifi.role`), the mock AP (:class:`pynet.wifi.ap.MockAP`)
+and the mock station (:class:`pynet.wifi.client.MockSTA`).
 """
-from . import crypto, frames, handshake, keys
+from . import ap, client, crypto, frames, handshake, keys, role
 
 __all__ = [
+    'ap',
+    'client',
     'crypto',
     'frames',
     'handshake',
     'keys',
+    'role',
 ]

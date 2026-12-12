@@ -1,0 +1,361 @@
+"""Mock WPA2-PSK station (fake supplicant) for e2e tests and guest stand-ins.
+
+The STA drives the client side of the full connection sequence over an
+:mod:`~pynet.wifi.role` air link: passive scan (beacon) to learn the
+BSSID, open-system authentication, association with the RSN IE, then the
+4-way handshake as supplicant — M2 with a fresh SNonce, M3 key-data
+unwrap + GTK extraction, M4.  Every received EAPOL-Key MIC is verified;
+a mismatch is recorded on :attr:`error` and the handshake aborts.
+
+Like the AP, lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`
+(daemon loop thread, idempotent ``stop()``, context manager).  Connect
+to a listening AP via ``socket_path=``, or take a pre-connected ``sock=``
+for socketpair e2e.
+"""
+import os
+import socket
+import threading
+import time
+from typing import Optional, Tuple
+
+from .crypto import aes_key_unwrap
+from .frames import (
+    EAPOL_TYPE_KEY,
+    EID_RSN,
+    EID_VENDOR_SPECIFIC,
+    FTYPE_MGMT,
+    KEYDATA_GROUP_KEY,
+    STYPE_ASSOC_RESP,
+    STYPE_ASSOC_REQ,
+    STYPE_AUTH,
+    STYPE_BEACON,
+    STYPE_DEAUTH,
+    STYPE_DISASSOC,
+    STYPE_PROBE_RESP,
+    Dot11Header,
+    build_association_request,
+    build_authentication,
+    build_deauth,
+    eapol_data_frame,
+    is_mgmt,
+    parse_ies,
+    parse_authentication,
+    parse_beacon,
+    parse_deauth,
+    parse_eapol_header,
+    parse_key_body,
+    unwrap_eapol_80211,
+)
+from .handshake import build_m2, build_m4, verify_mic
+from .keys import build_rsn_ie, derive_pmk, derive_ptk
+from .role import AirSocket, ConnectionClosed, random_mac
+
+_SELECT_TIMEOUT = 0.05
+_JOIN_TIMEOUT = 3.0
+_BEACON_TIMEOUT = 5.0
+
+# State machine: auth -> assoc -> m1 (waiting for M1) -> m3 (waiting for
+# M3) -> secured; "down" on deauth/rejection.
+_STATE_AUTH = "auth"
+_STATE_ASSOC = "assoc"
+_STATE_M1 = "m1"
+_STATE_M3 = "m3"
+_STATE_SECURED = "secured"
+_STATE_DOWN = "down"
+
+
+class MockSTA:
+    """Mock WPA2-PSK-CCMP station."""
+
+    def __init__(self,
+                 ssid: bytes = b"pynet-mock",
+                 passphrase: str = "pynet-pass",
+                 addr: Optional[bytes] = None,
+                 socket_path: Optional[str] = None,
+                 sock: Optional[socket.socket] = None,
+                 rsn_ie: Optional[bytes] = None,
+                 capability: int = 0x0011,
+                 listen_interval: int = 0,
+                 rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96)):
+        if (socket_path is None) == (sock is None):
+            raise ValueError("provide exactly one of socket_path or sock")
+        if addr is not None and len(addr) != 6:
+            raise ValueError("station address must be 6 octets")
+        self.ssid = ssid
+        self.passphrase = passphrase
+        self.addr = addr if addr is not None else random_mac()
+        self.socket_path = socket_path
+        self._sock_arg = sock
+        self.rsn_ie = rsn_ie if rsn_ie is not None else build_rsn_ie()
+        self.capability = capability
+        self.listen_interval = listen_interval
+        self._rates = rates
+
+        self.running = False
+        self.error: Optional[BaseException] = None
+        self._lock = threading.Lock()
+        self._link: Optional[AirSocket] = None
+        self._thread: Optional[threading.Thread] = None
+
+        # handshake progress (written by the loop thread, read via events)
+        self.ap_addr: bytes = b""
+        self.aid: int = 0
+        self.state: str = _STATE_AUTH
+        self.deauth_reason: Optional[int] = None
+        self.anonce: bytes = b""
+        self.snonce: bytes = b""
+        self.pmk: bytes = b""
+        self.kck: bytes = b""
+        self.kek: bytes = b""
+        self.tk: bytes = b""
+        self.gtk: bytes = b""
+        self.last_beacon: Optional[dict] = None
+        self.data_frames = 0
+        self.malformed_frames = 0
+        self._tx_seq = 0
+        self._beacon_event = threading.Event()
+        self._handshake_event = threading.Event()
+
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
+
+    def start(self):
+        """Connect (path mode) and start the loop thread."""
+        try:
+            if self._sock_arg is not None:
+                self._link = AirSocket(self._sock_arg)
+            else:
+                self._link = AirSocket.connect(self.socket_path)
+            self.running = True
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        except BaseException:
+            self._shutdown()
+            raise
+
+    def stop(self):
+        """Stop the loop and close the link.  Idempotent."""
+        self.running = False
+        if self._thread is not None:
+            self._thread.join(timeout=_JOIN_TIMEOUT)
+            self._thread = None
+        self._shutdown()
+
+    def _shutdown(self):
+        if self._link is not None:
+            self._link.close()
+            self._link = None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.stop()
+
+    # ------------------------------------------------------------------
+    # waits
+    # ------------------------------------------------------------------
+
+    def wait_handshake(self, timeout: float) -> bool:
+        """Block until the 4-way handshake completes (M4 sent)."""
+        return self._handshake_event.wait(timeout)
+
+    def wait_beacon(self, timeout: float) -> bool:
+        """Block until a beacon with the configured SSID arrives."""
+        return self._beacon_event.wait(timeout)
+
+    def deauth(self, reason: int = 3):
+        """Send a deauth frame and tear the session down locally."""
+        assert self._link is not None and self.ap_addr
+        self._send_mgmt(STYPE_DEAUTH, build_deauth(reason))
+        self.deauth_reason = reason
+        self.state = _STATE_DOWN
+
+    # ------------------------------------------------------------------
+    # event loop
+    # ------------------------------------------------------------------
+
+    def _record_error(self, exc: BaseException):
+        with self._lock:
+            if self.error is None:
+                self.error = exc
+
+    def _run(self):
+        try:
+            deadline = time.monotonic() + _BEACON_TIMEOUT
+            auth_sent = False
+            while self.running and self.state != _STATE_DOWN:
+                frames = self._link.poll_frames(timeout=_SELECT_TIMEOUT)
+                for frame in frames:
+                    try:
+                        self._handle_frame(frame)
+                    except ValueError:
+                        self.malformed_frames += 1
+                if not auth_sent:
+                    if self._beacon_event.is_set():
+                        # Passive scan done: open-system auth (transaction 0).
+                        auth_sent = True
+                        self._send_mgmt(STYPE_AUTH,
+                                        build_authentication(0, 0, 0))
+                    elif time.monotonic() > deadline:
+                        self._record_error(
+                            RuntimeError("no beacon within timeout"))
+                        self.state = _STATE_DOWN
+        except ConnectionClosed as exc:
+            if self.running:
+                self._record_error(exc)
+        except Exception as exc:  # the loop must fail loudly, not silently
+            if self.running:
+                self._record_error(exc)
+
+    def _next_seq(self) -> int:
+        self._tx_seq = (self._tx_seq + 1) & 0xFFF
+        return self._tx_seq
+
+    def _send_mgmt(self, subtype: int, body: bytes):
+        assert self._link is not None and self.ap_addr
+        fc = FTYPE_MGMT | subtype
+        seq = self._next_seq()
+        frame = Dot11Header(fc, 0, self.ap_addr, self.addr, self.ap_addr,
+                            (seq << 4) & 0xFFF0).pack() + body
+        self._link.send(frame)
+
+    def _send_eapol(self, eapol: bytes):
+        assert self._link is not None and self.ap_addr
+        self._link.send(eapol_data_frame(self.ap_addr, self.addr, eapol,
+                                         to_sta=False, seq=self._next_seq()))
+
+    def _handle_frame(self, frame: bytes):
+        if len(frame) < 24:
+            raise ValueError("frame too short")
+        fc = int.from_bytes(frame[0:2], "little")
+        hdr = Dot11Header.parse(frame)
+        if not self.ap_addr:
+            self.ap_addr = hdr.addr2  # AP is the transmitter of every frame
+        body = frame[hdr.body_offset:]
+        if is_mgmt(fc):
+            subtype = fc & 0x00F0
+            if subtype == STYPE_AUTH:
+                self._handle_auth_response(body)
+            elif subtype == STYPE_ASSOC_RESP:
+                self._handle_assoc_response(body)
+            elif subtype in (STYPE_BEACON, STYPE_PROBE_RESP):
+                self._handle_beacon(body)
+            elif subtype in (STYPE_DEAUTH, STYPE_DISASSOC):
+                self._handle_deauth(parse_deauth(body)["reason_code"])
+            # action frames and the rest are out of scope
+        else:
+            eapol = unwrap_eapol_80211(body)
+            if eapol is None:
+                self.data_frames += 1
+            else:
+                self._handle_eapol(eapol)
+
+    # ------------------------------------------------------------------
+    # connection sequence
+    # ------------------------------------------------------------------
+
+    def _handle_beacon(self, body: bytes):
+        parsed = parse_beacon(body)
+        if parsed["ssid"] == self.ssid:
+            self.last_beacon = parsed
+            self._beacon_event.set()
+
+    def _handle_auth_response(self, body: bytes):
+        parsed = parse_authentication(body)
+        if parsed["status_code"] != 0:
+            self._record_error(
+                RuntimeError(f"authentication rejected: "
+                             f"status {parsed['status_code']}"))
+            self.state = _STATE_DOWN
+            return
+        # Open-system auth succeeded: associate with our RSN IE.
+        self._send_mgmt(
+            STYPE_ASSOC_REQ,
+            build_association_request(capability=self.capability,
+                                      listen_interval=self.listen_interval,
+                                      ssid=self.ssid, rates=self._rates,
+                                      extra_ies=((EID_RSN, self.rsn_ie[2:]),)))
+
+    def _handle_assoc_response(self, body: bytes):
+        _cap, status, aid = _parse_assoc_resp(body)
+        if status != 0:
+            self._record_error(
+                RuntimeError(f"association rejected: status {status}"))
+            self.state = _STATE_DOWN
+            return
+        self.aid = aid
+        self.state = _STATE_M1  # waiting for M1
+
+    def _handle_deauth(self, reason: int):
+        self.deauth_reason = reason
+        self.state = _STATE_DOWN
+
+    # ------------------------------------------------------------------
+    # 4-way handshake (supplicant side)
+    # ------------------------------------------------------------------
+
+    def _handle_eapol(self, eapol: bytes):
+        version, pkt_type, _ = parse_eapol_header(eapol)
+        if version != 2 or pkt_type != EAPOL_TYPE_KEY:
+            return
+        kb = parse_key_body(eapol[4:])
+        if self.state == _STATE_M1:
+            self._handle_m1(eapol, kb)
+        elif self.state == _STATE_M3:
+            self._handle_m3(eapol, kb)
+        # M2/M4 received by a supplicant are not expected in infrastructure.
+
+    def _handle_m1(self, eapol: bytes, kb: dict):
+        self.anonce = kb["nonce"]
+        self.snonce = os.urandom(32)
+        if not self.pmk:
+            self.pmk = derive_pmk(self.passphrase, self.ssid)
+        kck, kek, tk = derive_ptk(self.pmk, self.ap_addr, self.addr,
+                                  self.anonce, self.snonce)
+        self.kck, self.kek, self.tk = kck, kek, tk
+        # M2 echoes M1's replay counter and carries the RSN IE as key data.
+        self._send_eapol(build_m2(kck, self.snonce, kb["replay_counter"],
+                                  self.rsn_ie))
+        self.state = _STATE_M3
+
+    def _handle_m3(self, eapol: bytes, kb: dict):
+        if not verify_mic(self.kck, eapol):
+            self._record_error(RuntimeError("M3 MIC verification failed"))
+            self.state = _STATE_DOWN
+            return
+        gtk = self._extract_group_key(kb["key_data"])
+        if gtk is None:
+            self._record_error(
+                RuntimeError("M3 key data carried no GROUPKEY KDE"))
+            self.state = _STATE_DOWN
+            return
+        self.gtk = gtk
+        # M4 echoes M3's replay counter; empty key data for PSK.
+        self._send_eapol(build_m4(self.kck, kb["replay_counter"]))
+        self.state = _STATE_SECURED
+        self._handshake_event.set()
+
+    def _extract_group_key(self, key_data: bytes) -> Optional[bytes]:
+        """Unwrap KWP key data and pull the GTK out of the GROUPKEY KDE."""
+        try:
+            padded = aes_key_unwrap(self.kek, key_data)
+        except ValueError:
+            return None
+        for eid, payload in parse_ies(padded):
+            if (eid == EID_VENDOR_SPECIFIC
+                    and payload[:4] == KEYDATA_GROUP_KEY):
+                return payload[4 + 2:]  # selector + key index + zero + key
+        return None
+
+
+def _parse_assoc_resp(body: bytes) -> Tuple[int, int, int]:
+    """Return ``(capability, status, aid)`` from an association response."""
+    if len(body) < 6:
+        raise ValueError("association response too short")
+    cap = int.from_bytes(body[0:2], "little")
+    status = int.from_bytes(body[2:4], "little")
+    aid = int.from_bytes(body[4:6], "little")
+    return cap, status, aid
