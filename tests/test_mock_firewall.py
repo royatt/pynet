@@ -108,6 +108,36 @@ def test_stream_framing_coalesced_and_split_writes(socket_path):
         assert fw.valid_count == 1
         assert fw.invalid_count == 2
 
+def test_stream_split_frame_waits_for_complete_frame(socket_path):
+    """
+    Regression: the reassembly loop must not frame a split write from its
+    partial header alone.  The length is decidable from the first half, but
+    the mock has to wait for the remaining bytes -- otherwise it answers
+    with garbage and misparses the rest of the stream (FrameError -> EOF).
+    """
+    frame = _ip_frame(_IP_A, _IP_B, 0x7000, 0x0050, 0x02)
+    with MockFirewall(socket_path=socket_path) as fw:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as raw:
+            raw.connect(socket_path)
+            raw.settimeout(0.3)
+            split = len(frame) // 2
+            raw.sendall(frame[:split])
+            # Incomplete frame buffered: the mock must stay silent.
+            with pytest.raises(socket.timeout):
+                raw.recv(65536)
+            raw.sendall(frame[split:])
+            raw.settimeout(10.0)
+            resp = b""
+            while len(resp) < 1 + len(frame):
+                chunk = raw.recv(65536)
+                assert chunk, "mock closed the connection early"
+                resp += chunk
+            assert resp == b'\x01' + frame
+
+        assert fw.error is None
+        assert fw.received_count == 1
+        assert fw.valid_count == 1
+
 def test_dgram_mode_verdicts_and_echo(socket_path):
     with MockFirewall(socket_path=socket_path, sock_type=socket.SOCK_DGRAM) as fw:
         with FirewallClient(socket_path=socket_path,

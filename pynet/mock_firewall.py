@@ -194,14 +194,17 @@ class MockFirewall:
         try:
             while self.running:
                 # Reassemble exactly one frame from the byte stream; how the
-                # sender chunked its writes carries no meaning here.
+                # sender chunked its writes carries no meaning here.  The
+                # length may be decidable from the header alone, so wait for
+                # the full frame_len bytes -- slicing a partial buffer would
+                # frame garbage and misparse the remainder.
                 while True:
                     frame_len = self._frame_length(buf)
-                    if frame_len >= 0:
+                    if frame_len >= 0 and len(buf) >= frame_len:
                         break
                     chunk = client_sock.recv(65536)
                     if not chunk:
-                        return  # client went away
+                        return  # client went away mid-frame
                     buf += chunk
                 frame, buf = buf[:frame_len], buf[frame_len:]
 
