@@ -391,9 +391,13 @@ class MockSTA:
                         self._record_error(
                             RuntimeError("no beacon within timeout"))
                         self.state = _STATE_DOWN
-        except ConnectionClosed as exc:
-            if self.running:
-                self._record_error(exc)
+        except ConnectionClosed:
+            # Peer closed the air link: routine link management -- the
+            # AP side drops closed links silently as well.  Recording
+            # this would make stop() order-dependent: stopping the AP
+            # first leaves a window in which the STA sees the EOF as
+            # an error.
+            pass
         except Exception as exc:  # the loop must fail loudly, not silently
             if self.running:
                 self._record_error(exc)
