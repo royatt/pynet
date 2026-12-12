@@ -95,8 +95,13 @@ def test_open_sta_against_secured_ap_rejected():
     ap.start()
     sta.start()
     try:
-        assert _wait_for(lambda: ap.assoc_rejected == 1)
-        assert sta.state == "down"
+        # The AP counts the rejection when it *sends* the response; the
+        # STA reaches "down" only when it *processes* that response.
+        # Wait for the whole chain, not just the AP-side counter.
+        assert _wait_for(lambda: ap.assoc_rejected == 1
+                         and sta.state == "down"), (
+            f"rejection never reached the STA: state={sta.state} "
+            f"error={sta.error}")
         assert isinstance(sta.error, RuntimeError)
         assert "association rejected" in str(sta.error)
     finally:
