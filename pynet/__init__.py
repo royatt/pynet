@@ -16,6 +16,7 @@ from .headers import (
     PPPoEHeader,
     VlanTag,
 )
+from .hooks import HookRegistry
 from .mock_firewall import MockFirewall
 
 __all__ = [
@@ -35,4 +36,5 @@ __all__ = [
     'MockFirewall',
     'FirewallBridge',
     'BridgeStats',
+    'HookRegistry',
 ]

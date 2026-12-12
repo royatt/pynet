@@ -16,24 +16,28 @@ from ..errors import (
     StateError,
     TransportError,
 )
-from . import ap, client, crypto, frames, handshake, keys, role, uplink
+from . import ap, client, config, crypto, frames, handshake, keys, role, uplink
+from .config import APConfig, STAConfig
 from .role import ConnectionClosed
 
 __all__ = [
     'ap',
     'client',
+    'config',
     'crypto',
     'frames',
     'handshake',
     'keys',
     'role',
     'uplink',
+    'APConfig',
     'ConfigError',
     'ConnectionClosed',
     'CryptoError',
     'FrameError',
     'HandshakeError',
     'PyNetError',
+    'STAConfig',
     'StateError',
     'TransportError',
 ]

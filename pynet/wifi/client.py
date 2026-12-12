@@ -27,10 +27,13 @@ import selectors
 import socket
 import threading
 import time
+from collections import deque
 from types import TracebackType
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Deque, Dict, List, Optional, Tuple, Type
 
 from ..errors import ConfigError, FrameError, StateError
+from ..hooks import HookRegistry
+from .config import STAConfig
 from .crypto import aes_key_unwrap, ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
     EAPOL_TYPE_KEY,
@@ -114,10 +117,18 @@ class MockSTA:
         self.socket_path = socket_path
         self._sock_arg = sock
         self._uplink = uplink
-        self.rsn_ie = rsn_ie if rsn_ie is not None else build_rsn_ie()
-        self.capability = capability
-        self.listen_interval = listen_interval
-        self._rates = rates
+        self.config = STAConfig(
+            ssid=ssid, passphrase=passphrase, addr=self.addr,
+            rsn_ie=rsn_ie if rsn_ie is not None else build_rsn_ie(),
+            capability=capability, listen_interval=listen_interval,
+            rates=rates)
+        self.hooks = HookRegistry()
+
+        # inject_raw plumbing: a queue plus a self-pipe that wakes the
+        # loop thread's select() the moment a frame is queued.
+        self._inject_queue: Deque[bytes] = deque()
+        self._inject_r, self._inject_w = os.pipe()
+        os.set_blocking(self._inject_r, False)
 
         self.running = False
         self.error: Optional[BaseException] = None
@@ -128,7 +139,7 @@ class MockSTA:
         # handshake progress (written by the loop thread, read via events)
         self.ap_addr: bytes = b""
         self.aid: int = 0
-        self.state: str = _STATE_AUTH
+        self._state: str = _STATE_AUTH
         self.deauth_reason: Optional[int] = None
         self.anonce: bytes = b""
         self.snonce: bytes = b""
@@ -188,6 +199,7 @@ class MockSTA:
         if self._uplink is not None:
             self._uplink.close()
             self._uplink = None
+        self._close_inject_pipe()
 
     def __enter__(self) -> "MockSTA":
         self.start()
@@ -197,6 +209,65 @@ class MockSTA:
                  exc_val: Optional[BaseException],
                  exc_tb: Optional[TracebackType]) -> None:
         self.stop()
+
+    # ------------------------------------------------------------------
+    # state
+    # ------------------------------------------------------------------
+
+    @property
+    def state(self) -> str:
+        """Current connection state; assignments fire the ``state`` hook."""
+        return self._state
+
+    @state.setter
+    def state(self, value: str) -> None:
+        self._state = value
+        self.hooks.fire("state", value)
+
+    # ------------------------------------------------------------------
+    # raw injection (test / negative-path API)
+    # ------------------------------------------------------------------
+
+    def inject_raw(self, frame: bytes) -> None:
+        """Deliver ``frame`` as if it arrived from the AP over the air.
+
+        The frame takes the same receive path (including the ``frame``
+        hook) as a real transmission, bypassing socket plumbing so tests
+        can craft hostile frames without hand-rolling the wire prefix.
+        Delivery happens on the loop thread, not synchronously here;
+        raises StateError unless the station is running.
+        """
+        if not self.running:
+            raise StateError("STA is not running")
+        with self._lock:
+            self._inject_queue.append(frame)
+        os.write(self._inject_w, b"I")
+
+    def _drain_inject(self) -> None:
+        inject_r = self._inject_r
+        assert inject_r is not None  # stop() joins the loop before closing
+        try:
+            os.read(inject_r, 4096)
+        except BlockingIOError:
+            pass
+        with self._lock:
+            pending = list(self._inject_queue)
+            self._inject_queue.clear()
+        for frame in pending:
+            try:
+                self._handle_frame(frame)
+            except ValueError:
+                self.malformed_frames += 1
+
+    def _close_inject_pipe(self) -> None:
+        for attr in ("_inject_r", "_inject_w"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # waits
@@ -214,9 +285,12 @@ class MockSTA:
     def deauth(self, reason: int = 3) -> None:
         """Send a deauth frame and tear the session down locally."""
         assert self._link is not None and self.ap_addr
-        self._send_mgmt(STYPE_DEAUTH, build_deauth(reason))
+        # Tear down locally first: the AP's deauth echo must not fire a
+        # second "deauth" hook event for a self-initiated teardown.
         self.deauth_reason = reason
         self.state = _STATE_DOWN
+        self._send_mgmt(STYPE_DEAUTH, build_deauth(reason))
+        self.hooks.fire("deauth", reason)
 
     def stats(self) -> Dict[str, int]:
         """Snapshot of every counter as a plain dict copy."""
@@ -249,6 +323,7 @@ class MockSTA:
             pn = self._tx_pn.to_bytes(6, "big")
             plain = ccmp_encrypt(self.tk, plain, pn, self.addr)
         self._link.send(plain)
+        self.hooks.fire("send", plain)
 
     def wait_data(self, timeout: float) -> bool:
         """Block until at least one Ethernet frame is queued."""
@@ -280,12 +355,17 @@ class MockSTA:
             if self._uplink is not None:
                 sel.register(self._uplink.fileno, selectors.EVENT_READ,
                              "uplink")
+            inject_r = self._inject_r
+            assert inject_r is not None  # __init__ makes it; stop() joins first
+            sel.register(inject_r, selectors.EVENT_READ, "inject")
             deadline = time.monotonic() + _BEACON_TIMEOUT
             auth_sent = False
             while self.running and self.state != _STATE_DOWN:
                 for key, _events in sel.select(timeout=_SELECT_TIMEOUT):
                     if key.data == "uplink":
                         self._pump_uplink_to_air()
+                    elif key.data == "inject":
+                        self._drain_inject()
                     else:
                         for frame in link.poll_frames(timeout=0.0):
                             try:
@@ -368,13 +448,17 @@ class MockSTA:
         frame = Dot11Header(fc, 0, self.ap_addr, self.addr, self.ap_addr,
                             (seq << 4) & 0xFFF0).pack() + body
         self._link.send(frame)
+        self.hooks.fire("send", frame)
 
     def _send_eapol(self, eapol: bytes) -> None:
         assert self._link is not None and self.ap_addr
-        self._link.send(eapol_data_frame(self.ap_addr, self.addr, eapol,
-                                         to_sta=False, seq=self._next_seq()))
+        frame = eapol_data_frame(self.ap_addr, self.addr, eapol,
+                                 to_sta=False, seq=self._next_seq())
+        self._link.send(frame)
+        self.hooks.fire("send", frame)
 
     def _handle_frame(self, frame: bytes) -> None:
+        self.hooks.fire("frame", frame)
         if len(frame) < 24:
             raise FrameError("frame too short")
         fc = int.from_bytes(frame[0:2], "little")
@@ -411,6 +495,7 @@ class MockSTA:
                 self._data_queue.append(body)
             self.data_frames += 1
             self._data_event.set()
+            self.hooks.fire("data", body)
             return
         if not (fc & FCTL_PROTECTED) or self.state != _STATE_SECURED:
             self.data_dropped += 1
@@ -433,10 +518,12 @@ class MockSTA:
         except ValueError:
             self.data_decrypt_failures += 1
             return
+        eth = plain[hdr.body_offset:]
         with self._lock:
-            self._data_queue.append(plain[hdr.body_offset:])
+            self._data_queue.append(eth)
         self.data_frames += 1
         self._data_event.set()
+        self.hooks.fire("data", eth)
 
     # ------------------------------------------------------------------
     # connection sequence
@@ -447,6 +534,7 @@ class MockSTA:
         if parsed["ssid"] == self.ssid:
             self.last_beacon = parsed
             self._beacon_event.set()
+            self.hooks.fire("beacon", parsed)
 
     def _handle_auth_response(self, body: bytes) -> None:
         parsed = parse_authentication(body)
@@ -457,12 +545,13 @@ class MockSTA:
             self.state = _STATE_DOWN
             return
         # Open-system auth succeeded: associate (RSN IE only if secured).
-        extra_ies = () if self._open_mode else ((EID_RSN, self.rsn_ie[2:]),)
+        extra_ies = (() if self._open_mode
+                     else ((EID_RSN, self.config.rsn_ie[2:]),))
         self._send_mgmt(
             STYPE_ASSOC_REQ,
-            build_association_request(capability=self.capability,
-                                      listen_interval=self.listen_interval,
-                                      ssid=self.ssid, rates=self._rates,
+            build_association_request(capability=self.config.capability,
+                                      listen_interval=self.config.listen_interval,
+                                      ssid=self.ssid, rates=self.config.rates,
                                       extra_ies=extra_ies))
 
     def _handle_assoc_response(self, body: bytes) -> None:
@@ -488,6 +577,8 @@ class MockSTA:
         self.state = _STATE_M1  # waiting for M1
 
     def _handle_deauth(self, reason: int) -> None:
+        if self.state != _STATE_DOWN:
+            self.hooks.fire("deauth", reason)
         _LOG.warning("deauthenticated by AP (reason %d)", reason)
         self.deauth_reason = reason
         self.state = _STATE_DOWN
@@ -518,7 +609,7 @@ class MockSTA:
         self.kck, self.kek, self.tk = kck, kek, tk
         # M2 echoes M1's replay counter and carries the RSN IE as key data.
         self._send_eapol(build_m2(kck, self.snonce, kb["replay_counter"],
-                                  self.rsn_ie))
+                                  self.config.rsn_ie))
         self.state = _STATE_M3
 
     def _handle_m3(self, eapol: bytes, kb: Dict[str, Any]) -> None:

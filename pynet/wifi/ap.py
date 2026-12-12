@@ -29,10 +29,13 @@ import selectors
 import socket
 import threading
 import time
+from collections import deque
 from types import TracebackType
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Deque, Dict, List, Optional, Tuple, Type
 
-from ..errors import ConfigError, FrameError
+from ..errors import ConfigError, FrameError, StateError
+from ..hooks import HookRegistry
+from .config import APConfig
 from .crypto import ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
     AKM_PSK,
@@ -136,18 +139,23 @@ class MockAP:
         self._open_mode = passphrase is None  # open network: no RSN, no CCMP
         self.bssid = bssid if bssid is not None else random_mac()
         self.socket_path = socket_path
-        self.beacon_interval = beacon_interval
         self._uplink = uplink
         self.rsn_ie = build_rsn_ie(group_cipher, pairwise, akms, capability)
-        self.key_index = key_index
         self._sock_arg = sock
-        self._gtk_override = gtk
-        self._gmk = gmk
-        self._gnonce = gnonce
-        self._time_bytes = time_bytes
-        self._random_bytes = random_bytes
-        self._rates = rates
-        self._ds_params = ds_params
+        self.config = APConfig(
+            ssid=ssid, passphrase=passphrase, bssid=self.bssid,
+            beacon_interval=beacon_interval, group_cipher=group_cipher,
+            pairwise=pairwise, akms=akms, capability=capability,
+            key_index=key_index, rates=rates, ds_params=ds_params,
+            gtk=gtk, gmk=gmk, gnonce=gnonce, time_bytes=time_bytes,
+            random_bytes=random_bytes)
+        self.hooks = HookRegistry()
+
+        # inject_raw plumbing: a queue plus a self-pipe that wakes the
+        # loop thread's select() the moment a frame is queued.
+        self._inject_queue: Deque[Tuple[AirSocket, bytes]] = deque()
+        self._inject_r, self._inject_w = os.pipe()
+        os.set_blocking(self._inject_r, False)
 
         self.running = False
         self.error: Optional[BaseException] = None
@@ -241,6 +249,7 @@ class MockAP:
             except OSError:
                 pass
             self._listen_sock = None
+        self._close_inject_pipe()
 
     def __enter__(self) -> "MockAP":
         self.start()
@@ -288,6 +297,9 @@ class MockAP:
             if self._uplink is not None:
                 sel.register(self._uplink.fileno, selectors.EVENT_READ,
                              "uplink")
+            inject_r = self._inject_r
+            assert inject_r is not None  # __init__ makes it; stop() joins first
+            sel.register(inject_r, selectors.EVENT_READ, "inject")
             self._next_beacon = time.monotonic()
             while self.running:
                 for key, _events in sel.select(timeout=_SELECT_TIMEOUT):
@@ -295,18 +307,14 @@ class MockAP:
                         self._accept(sel)
                     elif key.data == "uplink":
                         self._handle_uplink(sel, key)
+                    elif key.data == "inject":
+                        self._drain_inject(sel)
                     else:
                         link = key.data
                         if link not in self._links:
                             continue
                         if not self._handle_link(link):
-                            try:
-                                sel.unregister(link.sock)
-                            except (KeyError, ValueError):
-                                pass
-                            link.close()
-                            with self._lock:
-                                self._links.pop(link, None)
+                            self._drop_link(link, sel)
                 self._beacon_tick()
         except Exception as exc:  # the loop must fail loudly, not silently
             if self.running:
@@ -328,11 +336,78 @@ class MockAP:
         sel.register(link.sock, selectors.EVENT_READ, link)
         _LOG.debug("air link accepted")
 
+    # ------------------------------------------------------------------
+    # raw injection (test / negative-path API)
+    # ------------------------------------------------------------------
+
+    @property
+    def links(self) -> List[AirSocket]:
+        """Snapshot of the currently connected air links."""
+        with self._lock:
+            return list(self._links)
+
+    def inject_raw(self, link: AirSocket, frame: bytes) -> None:
+        """Deliver ``frame`` to ``link`` as if it arrived over the air.
+
+        The frame takes the same receive path (including the ``frame``
+        hook) as a real transmission, bypassing socket plumbing so tests
+        can craft hostile frames without hand-rolling the wire prefix.
+        Delivery happens on the loop thread, not synchronously here;
+        raises StateError unless the AP is running.
+        """
+        if not self.running:
+            raise StateError("AP is not running")
+        with self._lock:
+            self._inject_queue.append((link, frame))
+        os.write(self._inject_w, b"I")
+
+    def _drain_inject(self, sel: selectors.DefaultSelector) -> None:
+        inject_r = self._inject_r
+        assert inject_r is not None  # stop() joins the loop before closing
+        try:
+            os.read(inject_r, 4096)
+        except BlockingIOError:
+            pass
+        with self._lock:
+            pending = list(self._inject_queue)
+            self._inject_queue.clear()
+        for link, frame in pending:
+            session = self._links.get(link)
+            if session is None:
+                continue  # link departed between queueing and draining
+            try:
+                self._handle_frame(link, session, frame)
+            except _DropLink:
+                self._drop_link(link, sel)
+            except ValueError:
+                self.malformed_frames += 1
+            except OSError as exc:
+                self._record_error(exc)
+
+    def _drop_link(self, link: AirSocket, sel: selectors.DefaultSelector) -> None:
+        try:
+            sel.unregister(link.sock)
+        except (KeyError, ValueError):
+            pass
+        link.close()
+        with self._lock:
+            self._links.pop(link, None)
+
+    def _close_inject_pipe(self) -> None:
+        for attr in ("_inject_r", "_inject_w"):
+            fd = getattr(self, attr)
+            if fd is not None:
+                setattr(self, attr, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def _beacon_tick(self) -> None:
         now = time.monotonic()
         if now < self._next_beacon:
             return
-        self._next_beacon = now + self.beacon_interval
+        self._next_beacon = now + self.config.beacon_interval
         with self._lock:
             targets = list(self._links.items())
         for link, session in targets:
@@ -340,8 +415,10 @@ class MockAP:
                 continue
             dest = session.sta_addr if session.sta_addr else BROADCAST_ADDR
             try:
-                link.send(self._beacon_frame(dest))
+                frame = self._beacon_frame(dest)
+                link.send(frame)
                 self.beacons_sent += 1
+                self.hooks.fire("send", frame)
             except OSError:
                 # A station that leaves mid-beacon is normal; never fatal.
                 _LOG.debug("beacon send failed (station departing?)",
@@ -351,8 +428,8 @@ class MockAP:
         body = build_beacon(
             self.bssid, self.ssid,
             timestamp=int(time.monotonic() * 1_000_000) & 0xFFFFFFFFFFFFFFFF,
-            beacon_int=100, capability=0x0011, rates=self._rates,
-            ds_params=self._ds_params,
+            beacon_int=100, capability=0x0011, rates=self.config.rates,
+            ds_params=self.config.ds_params,
             extra_ies=self._security_ies())
         fc = FTYPE_MGMT | STYPE_BEACON
         seq = self._next_seq()
@@ -399,6 +476,7 @@ class MockAP:
 
     def _handle_frame(self, link: AirSocket, session: StaSession,
                       frame: bytes) -> None:
+        self.hooks.fire("frame", frame)
         if len(frame) < 24:
             raise FrameError("frame too short")
         fc = int.from_bytes(frame[0:2], "little")
@@ -540,6 +618,7 @@ class MockAP:
         if key is not None and pn is not None:
             plain = ccmp_encrypt(key, plain, pn, self.bssid)
         link.send(plain)
+        self.hooks.fire("send", plain)
         self.uplink_to_air += 1
 
     def _send_mgmt(self, link: AirSocket, session: StaSession,
@@ -550,6 +629,7 @@ class MockAP:
         frame = Dot11Header(fc, 0, a1, self.bssid, self.bssid,
                             (seq << 4) & 0xFFF0).pack() + body
         link.send(frame)
+        self.hooks.fire("send", frame)
 
     def _handle_auth(self, link: AirSocket, session: StaSession, body: bytes) -> None:
         self.auth_frames += 1
@@ -574,7 +654,8 @@ class MockAP:
                         build_beacon(self.bssid, self.ssid,
                                      timestamp=int(time.monotonic() * 1_000_000),
                                      beacon_int=100, capability=0x0011,
-                                     rates=self._rates, ds_params=self._ds_params,
+                                     rates=self.config.rates,
+                                     ds_params=self.config.ds_params,
                                      extra_ies=self._security_ies()))
 
     def _handle_assoc(self, link: AirSocket, session: StaSession,
@@ -602,7 +683,7 @@ class MockAP:
             self.assoc_rejected += 1
             self._send_mgmt(link, session, STYPE_ASSOC_RESP,
                             build_association_response(status=_STATUS_REJECT,
-                                                       aid=0, rates=self._rates))
+                                                       aid=0, rates=self.config.rates))
             return
         session.aid = self._next_aid
         self._next_aid += 1
@@ -615,28 +696,30 @@ class MockAP:
             self._send_mgmt(link, session, STYPE_ASSOC_RESP,
                             build_association_response(status=_STATUS_SUCCESS,
                                                        aid=session.aid,
-                                                       rates=self._rates))
+                                                       rates=self.config.rates))
             return
         assert self.passphrase is not None  # open mode returned above
         session.pmk = derive_pmk(self.passphrase, self.ssid)
         session.anonce = os.urandom(32)
-        session.gmk = self._gmk if self._gmk is not None else os.urandom(16)
-        session.gnonce = (self._gnonce if self._gnonce is not None
+        session.gmk = self.config.gmk if self.config.gmk is not None else os.urandom(16)
+        session.gnonce = (self.config.gnonce if self.config.gnonce is not None
                           else os.urandom(32))
-        if self._gtk_override is not None:
-            session.gtk = self._gtk_override
+        if self.config.gtk is not None:
+            session.gtk = self.config.gtk
         else:
             session.gtk = derive_gtk(session.gmk, self.bssid, session.gnonce,
-                                     16, self._time_bytes, self._random_bytes)
+                                     16, self.config.time_bytes,
+                                     self.config.random_bytes)
         # The response carries the AP's own RSN IE (empty on an open BSS).
         self._send_mgmt(link, session, STYPE_ASSOC_RESP,
                         build_association_response(status=_STATUS_SUCCESS,
                                                    aid=session.aid,
-                                                   rates=self._rates,
+                                                   rates=self.config.rates,
                                                    extra_ies=self._security_ies()))
         # M1 carries replay counter 0; the counter then advances to 1 for M3.
         session.expect = "m2"
         session.replay = 0
+        self.hooks.fire("associate", session.sta_addr)
         self._send_eapol(link, session,
                          build_m1(session.anonce, replay_counter_bytes(0)))
         session.replay = 1
@@ -644,6 +727,7 @@ class MockAP:
     def _handle_deauth(self, link: AirSocket, session: StaSession,
                        body: bytes, deauth: bool) -> None:
         reason = parse_deauth(body)["reason_code"]
+        self.hooks.fire("deauth", session.sta_addr, reason)
         self._send_mgmt(link, session,
                         STYPE_DEAUTH if deauth else STYPE_DISASSOC,
                         build_deauth(reason) if deauth
@@ -682,7 +766,7 @@ class MockAP:
         session.kck, session.kek, session.tk = kck, kek, tk
         m3 = build_m3(kck, kek, session.anonce,
                       replay_counter_bytes(session.replay), self.rsn_ie,
-                      session.gtk, key_index=self.key_index)
+                      session.gtk, key_index=self.config.key_index)
         session.expect = "m4"
         self._send_eapol(link, session, m3)
         session.replay = 2
@@ -701,15 +785,19 @@ class MockAP:
         session.secured = True
         session.expect = None
         self.handshakes_completed += 1
+        self.hooks.fire("handshake", session.sta_addr)
         _LOG.info("4-way handshake complete with %s",
                   session.sta_addr.hex(":"))
 
     def _send_eapol(self, link: AirSocket, session: StaSession,
                     eapol: bytes) -> None:
-        link.send(eapol_data_frame(self.bssid, session.sta_addr, eapol,
-                                   to_sta=True, seq=self._next_seq()))
+        frame = eapol_data_frame(self.bssid, session.sta_addr, eapol,
+                                 to_sta=True, seq=self._next_seq())
+        link.send(frame)
+        self.hooks.fire("send", frame)
 
     def _teardown(self, link: AirSocket, session: StaSession, reason: int) -> None:
+        self.hooks.fire("deauth", session.sta_addr, reason)
         _LOG.warning("tearing down %s: handshake failure (reason %d)",
                      session.sta_addr.hex(":"), reason)
         try:
