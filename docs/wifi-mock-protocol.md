@@ -34,7 +34,7 @@ Frames on the link are **length-prefixed**:
 * Maximum frame length: **4095** octets (`MAX_AIR_FRAME_LEN`).  Longer
   frames are a protocol violation — the receiver tears the link down.
 * No FCS, no preamble, no PLCP: the raw 802.11 MAC frame only.  The
-  mock adds no LLC/SNAP to user data (see §6.4) and none to EAPOL
+  mock adds no LLC/SNAP to user data (see §7.1) and none to EAPOL
   beyond what §5.1 specifies.
 * Streams may interleave arbitrarily: readers must re-frame on the
   length prefix (`pynet.wifi.frames.AirDecoder` is the reference).
@@ -45,7 +45,7 @@ link; there is no separate control channel.
 ## 2. 802.11 MAC header
 
 Standard 24-octet header (32 with A4, 26 with QoS — the mock uses QoS
-data, see §6), fields as on the wire:
+data, see §7.1), fields as on the wire:
 
 | Field | Size | Notes |
 |---|---|---|
@@ -74,7 +74,8 @@ deauth 0x00C0, action 0x00D0; QoS data is type=data with the QoS bit
 ```
 
 The mock sets `FCTL_PROTECTED` on every CCMP-encrypted data frame and
-clears it on open-network frames; the receiver **must** gate on it (§6.5).
+clears it on open-network frames; the receiver **must** gate on it
+(§7.4–§7.5).
 `FCTL_MOREDATA`/power-save bits are never used.
 
 ### 2.2 Infrastructure addressing (no A4)
@@ -86,7 +87,7 @@ clears it on open-network frames; the receiver **must** gate on it (§6.5).
 
 Broadcast/multicast from the AP uses the same FromDS form (A1 = the
 Ethernet destination, multicast bit set).  The Ethernet payload is the
-full Ethernet II frame (§6.4).
+full Ethernet II frame (§7.1).
 
 ### 2.3 Sequence numbers
 
@@ -124,8 +125,9 @@ STA                                AP
 * **Association response**: capability, status 0, AID (from 1), supported
   rates, and the AP's RSN IE.  A WPA-configured station that sees no RSN
   IE here must fail the association (the mock STA does).
-* Beacons stop for a link once that station associates (the mock sends
-  unicast beacons only to unassociated links).
+* Beacons stop for a link once that station associates; beacons go only
+  to unassociated links (destined for the authenticated station address,
+  or broadcast while it is unknown).
 
 Default parameters: SSID `pynet-mock`, passphrase `pynet-pass`,
 BSSID = random locally-administered unicast MAC, rates
@@ -156,8 +158,8 @@ AA AA 03 00 00 00 88 8E  ||  EAPOL frame
 ```
 
 (`LLC_SNAP_EAPOL`.)  A data frame whose body does not start with this
-prefix is user traffic (§6).  The receiver strips the 8-octet prefix to
-obtain the EAPOL frame.
+prefix is user traffic (§7.1).  The receiver strips the 8-octet prefix
+to obtain the EAPOL frame.
 
 ### 5.2 EAPOL-Key layout
 
@@ -195,12 +197,12 @@ Key data follows the 2-octet length field at offset 97.
 |---|---|---|---|---|
 | key_info | `0x008a` | `0x010a` | `0x13ca` | `0x030a` |
 | key length | 16 | 0 | 16 | 0 |
-| replay counter | 0 | echoes M1 (1*) | 1 | echoes M3 (2*) |
+| replay counter | 0 | echoes M1 (= 0) | 1 | echoes M3 (= 1) |
 | nonce | ANonce | SNonce | ANonce | all zeros |
 | key data | empty | RSN IE verbatim | AES-KWP-wrapped RSN IE ‖ GROUPKEY KDE | empty |
 
-\* The mock's wire replay counters are 0 for M1 and 1 for M3; each
-message echoes the counter of its predecessor verbatim.
+The mock's wire replay counters are 0 for M1 and 1 for M3; each message
+echoes the counter of its predecessor verbatim (BE64).
 
 Flag decode: `0x0008` KEY_TYPE (1 = pairwise), `0x0040` INSTALL,
 `0x0080` ACK, `0x0100` MIC, `0x0200` SECURE, `0x1000` ENCR_KEY_DATA;
@@ -227,9 +229,10 @@ a mismatch aborts the handshake (mock records the error and goes down).
   min(ANonce,SNonce) ‖ max(ANonce,SNonce)` where "min/max" is memcmp
   order (`os_memcmp(a,b) < 0` puts a first).
 * `GTK = P_SHA1(GMK, "Group key expansion", seed)` truncated to 16;
-  seed (78 octets) = `AA(6) ‖ GNonce(32) ‖ NTP-timestamp(8) ‖ random(16)`.
-  The guest never derives the GTK from the GMK in mock topologies — it
-  receives it in M3.
+  seed = 78-octet zeroed buffer `AA(6) ‖ GNonce(32) ‖ NTP-timestamp(8)
+  ‖ random(16)` (the random part defaults to `gtk_len` octets; the rest
+  of the buffer stays zero).  The guest never derives the GTK from the
+  GMK in mock topologies — it receives it in M3.
 * `PMKID = HMAC-SHA1(PMK, "PMK Name" ‖ AA ‖ SPA)[:16]` (not sent for PSK).
 * RSN IE payload: `version LE16=1 ‖ group cipher ‖ pairwise count LE16 ‖
   list ‖ akm count LE16 ‖ list ‖ capability LE16 ‖ [pmkid count + list]`.
@@ -264,9 +267,10 @@ complete Ethernet II frame exactly as it appeared on the wired side.
 * Encryption/decryption is AES-CCMP (128-bit key, 8-octet MIC/tag) per
   the kernel's CCM construction: B0 = `0x01 ‖ (qos_tid | mgmt<<4) ‖
   TA(6) ‖ PN(6)` padded, nonce = B0[1:14], AAD = raw A (masked frame
-  control with PROTECTED set, RETRY/PM/MOREDATA/ORDER cleared, subtype
-  bits cleared for data; addresses A1|A2|A3 on wire; sequence keeps only
-  the fragment nibble; +2 for QoS).  `TA` is the transmitter address (A2).
+  control with PROTECTED set, RETRY/PM/MOREDATA cleared, subtype bits
+  cleared for data, ORDER cleared for QoS data; addresses A1|A2|A3 on
+  wire; sequence keeps only the fragment nibble; +2 for QoS).  `TA` is
+  the transmitter address (A2).
 * **Replay check**: kernel-style 64-packet sliding window per receive
   key (TK window and GTK window are separate on the STA).  A frame whose
   PN is already seen, or older than the window, is dropped (counted, not
