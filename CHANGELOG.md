@@ -17,6 +17,25 @@ development](#pre-release-development-2026-10-22--2026-12-11).
   tests sample `/proc/stat` and drop to a low Mbps floor under CPU
   contention (delivery/correctness assertions unchanged).
 
+## [0.3.1] - 2026-12-13
+
+### Added
+
+- **Child exec mode** (`X`): `pynet.netns.child_exec(ctl, argv)` tells a
+  rootless endpoint child to replace its process image with an arbitrary
+  command after namespace setup.  The iperf3 e2e test now drives the
+  stock `pynet._endpoint_child` this way; the duplicated
+  `tests/iperf_child.py` variant is gone and the test no longer
+  monkeypatches a private attribute.
+
+### Fixed
+
+- **Order-independent shutdown**: `MockSTA.stop()` no longer races a
+  peer-closed air link into `error` ("air peer closed the link") when
+  the AP is stopped first -- the client now treats air-link EOF as
+  routine link management, matching the AP side.  Caught by
+  `tools/smoke_wifi_ap.py` failing ~50% of runs.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added
