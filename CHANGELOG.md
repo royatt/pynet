@@ -9,13 +9,23 @@ No release was tagged before 0.2.0; the pre-release development history
 (2026-10-22 .. 2026-12-11) is summarized under [Unreleased-era
 development](#pre-release-development-2026-10-22--2026-12-11).
 
+## [0.3.2] - 2026-12-13
+
+### Added
+
+- **pytest-repeat in dev extras**: the full suite is gated with
+  `--count 5` (1575 tests); repetition catches interleaving flakes a
+  single pass misses.
+
 ### Fixed
 
-- **Test stability**: `test_open_sta_against_secured_ap_rejected` now
-  waits for the STA to *process* the association rejection instead of
-  only the AP-side counter (the two are racy); the `bench` throughput
-  tests sample `/proc/stat` and drop to a low Mbps floor under CPU
-  contention (delivery/correctness assertions unchanged).
+- **MockFirewall stream reassembly**: the loop sliced a frame as soon
+  as its length was *decidable* from the header, without waiting for
+  the remaining bytes -- a split write arriving as a lone partial recv
+  was mis-framed (garbage verdict reply, then `FrameError` on the
+  remainder and an early close).  It now waits until the buffer holds
+  the full frame; pinned by a deterministic regression test that fails
+  against the old loop.
 
 ## [0.3.1] - 2026-12-13
 
@@ -51,6 +61,14 @@ development](#pre-release-development-2026-10-22--2026-12-11).
   `tools/gen_wifi_vectors.py` no longer defaults to machine-local paths.
 - **Demo docs**: README "Try it" section; e2e/smoke commands added to
   docs/index.md, docs/tutorial.md, and docs/architecture.md.
+
+### Fixed
+
+- **Test stability**: `test_open_sta_against_secured_ap_rejected` now
+  waits for the STA to *process* the association rejection instead of
+  only the AP-side counter (the two are racy); the `bench` throughput
+  tests sample `/proc/stat` and drop to a low Mbps floor under CPU
+  contention (delivery/correctness assertions unchanged).
 
 ## [0.2.0] - 2026-12-12
 
