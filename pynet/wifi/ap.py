@@ -19,7 +19,9 @@ Once a station is secured, user traffic rides CCMP: STA->AP data frames
 are replay-checked and decrypted with the station's TK and bridged to the
 optional wired-side :class:`~pynet.wifi.uplink.Uplink` (``stop()`` closes
 it), while uplink frames fan out to secured stations — GTK for
-broadcast/multicast destinations, the per-station TK for unicast.
+broadcast/multicast destinations, the per-station TK for unicast.  With
+``passphrase=None`` the BSS is open: no RSN IE, no 4-way handshake, and
+plain (unencrypted) data frames in both directions.
 """
 import os
 import selectors
@@ -91,7 +93,7 @@ class MockAP:
 
     def __init__(self,
                  ssid: bytes = b"pynet-mock",
-                 passphrase: str = "pynet-pass",
+                 passphrase: Optional[str] = "pynet-pass",
                  bssid: Optional[bytes] = None,
                  socket_path: Optional[str] = None,
                  sock: Optional[socket.socket] = None,
@@ -117,6 +119,7 @@ class MockAP:
             raise ValueError("BSSID must be 6 octets")
         self.ssid = ssid
         self.passphrase = passphrase
+        self._open_mode = passphrase is None  # open network: no RSN, no CCMP
         self.bssid = bssid if bssid is not None else random_mac()
         self.socket_path = socket_path
         self.beacon_interval = beacon_interval
@@ -323,11 +326,17 @@ class MockAP:
             timestamp=int(time.monotonic() * 1_000_000) & 0xFFFFFFFFFFFFFFFF,
             beacon_int=100, capability=0x0011, rates=self._rates,
             ds_params=self._ds_params,
-            extra_ies=((EID_RSN, self.rsn_ie[2:]),))
+            extra_ies=self._security_ies())
         fc = FTYPE_MGMT | STYPE_BEACON
         seq = self._next_seq()
         return Dot11Header(fc, 0, dest, self.bssid, self.bssid,
                            (seq << 4) & 0xFFF0).pack() + body
+
+    def _security_ies(self):
+        """RSN IE for secured networks; nothing for an open one."""
+        if self._open_mode:
+            return ()
+        return ((EID_RSN, self.rsn_ie[2:]),)
 
     def _next_seq(self) -> int:
         self._tx_seq = (self._tx_seq + 1) & 0xFFF
@@ -396,6 +405,13 @@ class MockAP:
     def _handle_data(self, session: StaSession, frame: bytes, fc: int,
                      hdr: Dot11Header, body: bytes):
         """STA -> AP user traffic: replay-check, decrypt, forward uplink."""
+        if self._open_mode:
+            if fc & FCTL_PROTECTED:
+                self.data_dropped += 1  # open BSS carries plain frames only
+                return
+            self.data_frames += 1
+            self._forward_to_uplink(body)
+            return
         if not (fc & FCTL_PROTECTED) or not session.secured or not session.tk:
             self.data_dropped += 1
             return
@@ -411,7 +427,9 @@ class MockAP:
             self.data_decrypt_failures += 1
             return
         self.data_frames += 1
-        eth = plain[hdr.body_offset:]
+        self._forward_to_uplink(plain[hdr.body_offset:])
+
+    def _forward_to_uplink(self, eth: bytes):
         if self._uplink is None:
             self.data_dropped += 1  # nowhere to forward
             return
@@ -442,8 +460,9 @@ class MockAP:
 
         Broadcast/multicast destinations fan out to every secured station
         under the GTK (shared PN counter); unicast destinations go to the
-        one matching station under its TK.  The mock is a hub: no MAC
-        learning, no filtering.
+        one matching station under its TK.  An open BSS fans the same way
+        with plain frames.  The mock is a hub: no MAC learning, no
+        intra-BSS switching, no filtering.
         """
         if len(eth) < 14:
             self.malformed_frames += 1
@@ -452,33 +471,40 @@ class MockAP:
         with self._lock:
             sessions = [(link, s) for link, s in self._links.items()
                         if s.associated and s.secured]
-        targets = []
+        targets = []  # (link, key, pn); key/pn are None on an open BSS
         if dst[0] & 0x01:  # multicast or broadcast: GTK to everyone
-            self._mcast_pn += 1
-            pn = self._mcast_pn.to_bytes(6, "big")
-            targets = [(link, s, s.gtk, pn) for link, s in sessions]
+            if self._open_mode:
+                targets = [(link, None, None) for link, _s in sessions]
+            else:
+                self._mcast_pn += 1
+                pn = self._mcast_pn.to_bytes(6, "big")
+                targets = [(link, s.gtk, pn) for link, s in sessions]
         else:
             for link, s in sessions:
                 if s.sta_addr == dst:
-                    s.tx_pn += 1
-                    targets.append((link, s, s.tk,
-                                    s.tx_pn.to_bytes(6, "big")))
+                    if self._open_mode:
+                        targets.append((link, None, None))
+                    else:
+                        s.tx_pn += 1
+                        targets.append((link, s.tk,
+                                        s.tx_pn.to_bytes(6, "big")))
         if not targets:
             self.uplink_dropped += 1
             return
-        for link, _session, key, pn in targets:
+        for link, key, pn in targets:
             try:
                 self._send_data(link, dst, src, eth, key, pn)
             except OSError:
                 self.uplink_dropped += 1
 
     def _send_data(self, link: AirSocket, dst: bytes, src: bytes,
-                   eth: bytes, key: bytes, pn: bytes):
+                   eth: bytes, key: Optional[bytes], pn: Optional[bytes]):
         plain = build_data_frame(dst, self.bssid, src, eth,
                                  seq=self._next_seq(), from_ds=True,
                                  qos_ctl=0)
-        frame = ccmp_encrypt(key, plain, pn, self.bssid)
-        link.send(frame)
+        if key is not None:
+            plain = ccmp_encrypt(key, plain, pn, self.bssid)
+        link.send(plain)
         self.uplink_to_air += 1
 
     def _send_mgmt(self, link: AirSocket, session: StaSession,
@@ -514,7 +540,7 @@ class MockAP:
                                      timestamp=int(time.monotonic() * 1_000_000),
                                      beacon_int=100, capability=0x0011,
                                      rates=self._rates, ds_params=self._ds_params,
-                                     extra_ies=((EID_RSN, self.rsn_ie[2:]),)))
+                                     extra_ies=self._security_ies()))
 
     def _handle_assoc(self, link: AirSocket, session: StaSession,
                       body: bytes):
@@ -526,14 +552,17 @@ class MockAP:
             raise _DropLink
         parsed = parse_association_request(body)
         rsn_payload = find_ie(parsed["ies"], EID_RSN)
-        reject = (parsed["ssid"] != self.ssid or rsn_payload is None)
-        if not reject:
-            try:
-                rsn = parse_rsn_ie(rsn_payload)
-                reject = (AKM_PSK not in rsn["akms"]
-                          or CIPHER_CCMP not in rsn["pairwise"])
-            except ValueError:
-                reject = True
+        if self._open_mode:
+            reject = parsed["ssid"] != self.ssid
+        else:
+            reject = (parsed["ssid"] != self.ssid or rsn_payload is None)
+            if not reject:
+                try:
+                    rsn = parse_rsn_ie(rsn_payload)
+                    reject = (AKM_PSK not in rsn["akms"]
+                              or CIPHER_CCMP not in rsn["pairwise"])
+                except ValueError:
+                    reject = True
         if reject:
             self.assoc_rejected += 1
             self._send_mgmt(link, session, STYPE_ASSOC_RESP,
@@ -543,7 +572,16 @@ class MockAP:
         session.aid = self._next_aid
         self._next_aid += 1
         session.associated = True
-        session.rsn_ie = build_ie(EID_RSN, rsn_payload)
+        session.rsn_ie = build_ie(EID_RSN, rsn_payload) if rsn_payload else b""
+        if self._open_mode:
+            # Open network: no key material, no 4-way handshake — the
+            # station is "secured" (i.e. usable) as soon as it associates.
+            session.secured = True
+            self._send_mgmt(link, session, STYPE_ASSOC_RESP,
+                            build_association_response(status=_STATUS_SUCCESS,
+                                                       aid=session.aid,
+                                                       rates=self._rates))
+            return
         session.pmk = derive_pmk(self.passphrase, self.ssid)
         session.anonce = os.urandom(32)
         session.gmk = self._gmk if self._gmk is not None else os.urandom(16)
@@ -554,10 +592,12 @@ class MockAP:
         else:
             session.gtk = derive_gtk(session.gmk, self.bssid, session.gnonce,
                                      16, self._time_bytes, self._random_bytes)
+        # The response carries the AP's own RSN IE (empty on an open BSS).
         self._send_mgmt(link, session, STYPE_ASSOC_RESP,
                         build_association_response(status=_STATUS_SUCCESS,
                                                    aid=session.aid,
-                                                   rates=self._rates))
+                                                   rates=self._rates,
+                                                   extra_ies=self._security_ies()))
         # M1 carries replay counter 0; the counter then advances to 1 for M3.
         session.expect = "m2"
         session.replay = 0

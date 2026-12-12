@@ -7,10 +7,14 @@ BSSID, open-system authentication, association with the RSN IE, then the
 unwrap + GTK extraction, M4.  Every received EAPOL-Key MIC is verified;
 a mismatch is recorded on :attr:`error` and the handshake aborts.
 
-Once secured, :meth:`~pynet.wifi.client.MockSTA.send_ethernet` encrypts
-and sends Ethernet frames under the station TK, and received CCMP data
-frames (TK for unicast, GTK for broadcast/multicast, each with its own
-replay window) are decrypted into a queue drained by :meth:`poll_data`.
+Once secured (handshake done, or associated on an open BSS),
+:meth:`~pynet.wifi.client.MockSTA.send_ethernet` sends Ethernet frames to
+the AP — CCMP-encrypted under the station TK on secured networks, plain
+on an open one — and received data frames (TK for unicast, GTK for
+broadcast/multicast, each with its own replay window) are decrypted into
+a queue drained by :meth:`poll_data`.  Pass ``passphrase=None`` for an
+open network; pass ``uplink=`` to bridge the STA between the air link
+and a wired-side :class:`~pynet.wifi.uplink.Uplink` (both directions).
 
 Like the AP, lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`
 (daemon loop thread, idempotent ``stop()``, context manager).  Connect
@@ -18,6 +22,7 @@ to a listening AP via ``socket_path=``, or take a pre-connected ``sock=``
 for socketpair e2e.
 """
 import os
+import selectors
 import socket
 import threading
 import time
@@ -56,6 +61,7 @@ from .frames import (
 from .handshake import build_m2, build_m4, verify_mic
 from .keys import build_rsn_ie, derive_pmk, derive_ptk
 from .role import AirSocket, ConnectionClosed, ReplayWindow, random_mac
+from .uplink import Uplink
 
 _SELECT_TIMEOUT = 0.05
 _JOIN_TIMEOUT = 3.0
@@ -76,10 +82,11 @@ class MockSTA:
 
     def __init__(self,
                  ssid: bytes = b"pynet-mock",
-                 passphrase: str = "pynet-pass",
+                 passphrase: Optional[str] = "pynet-pass",
                  addr: Optional[bytes] = None,
                  socket_path: Optional[str] = None,
                  sock: Optional[socket.socket] = None,
+                 uplink: Optional[Uplink] = None,
                  rsn_ie: Optional[bytes] = None,
                  capability: int = 0x0011,
                  listen_interval: int = 0,
@@ -90,9 +97,11 @@ class MockSTA:
             raise ValueError("station address must be 6 octets")
         self.ssid = ssid
         self.passphrase = passphrase
+        self._open_mode = passphrase is None  # open network: no RSN, no CCMP
         self.addr = addr if addr is not None else random_mac()
         self.socket_path = socket_path
         self._sock_arg = sock
+        self._uplink = uplink
         self.rsn_ie = rsn_ie if rsn_ie is not None else build_rsn_ie()
         self.capability = capability
         self.listen_interval = listen_interval
@@ -121,6 +130,8 @@ class MockSTA:
         self.data_decrypt_failures = 0
         self.data_replay_failures = 0
         self.data_dropped = 0
+        self.data_to_uplink = 0  # bridged air -> wired frames
+        self.data_from_uplink = 0  # bridged wired -> air frames
         self.malformed_frames = 0
         self._tx_seq = 0
         self._tx_pn = 0
@@ -161,6 +172,9 @@ class MockSTA:
         if self._link is not None:
             self._link.close()
             self._link = None
+        if self._uplink is not None:
+            self._uplink.close()
+            self._uplink = None
 
     def __enter__(self):
         self.start()
@@ -174,7 +188,8 @@ class MockSTA:
     # ------------------------------------------------------------------
 
     def wait_handshake(self, timeout: float) -> bool:
-        """Block until the 4-way handshake completes (M4 sent)."""
+        """Block until the station is usable: M4 sent (secured network)
+        or association accepted (open network)."""
         return self._handshake_event.wait(timeout)
 
     def wait_beacon(self, timeout: float) -> bool:
@@ -193,24 +208,27 @@ class MockSTA:
     # ------------------------------------------------------------------
 
     def send_ethernet(self, eth: bytes):
-        """Encrypt and send one Ethernet frame to the AP (STA -> DS).
+        """Send one Ethernet frame to the AP (STA -> DS).
 
-        Raises ``RuntimeError`` unless the 4-way handshake completed, and
-        ``ValueError`` on frames too short to carry MAC addresses.
+        Secured networks encrypt and authenticate it under the station
+        TK; an open BSS sends it in the clear.  Raises ``RuntimeError``
+        unless the station is associated (handshake completed, or open),
+        and ``ValueError`` on frames too short to carry MAC addresses.
         """
         if self.state != _STATE_SECURED:
             raise RuntimeError("station is not secured")
         assert self._link is not None and self.ap_addr
         if len(eth) < 14:
             raise ValueError("Ethernet frame too short")
-        self._tx_pn += 1
-        pn = self._tx_pn.to_bytes(6, "big")
         # ToDS infrastructure addressing: A1=BSSID, A2=SA, A3=DA.
         plain = build_data_frame(self.ap_addr, self.addr, eth[0:6], eth,
                                  seq=self._next_seq(), to_ds=True,
                                  qos_ctl=0)
-        frame = ccmp_encrypt(self.tk, plain, pn, self.addr)
-        self._link.send(frame)
+        if not self._open_mode:
+            self._tx_pn += 1
+            pn = self._tx_pn.to_bytes(6, "big")
+            plain = ccmp_encrypt(self.tk, plain, pn, self.addr)
+        self._link.send(plain)
 
     def wait_data(self, timeout: float) -> bool:
         """Block until at least one Ethernet frame is queued."""
@@ -234,16 +252,25 @@ class MockSTA:
                 self.error = exc
 
     def _run(self):
+        sel = selectors.DefaultSelector()
         try:
+            sel.register(self._link.sock, selectors.EVENT_READ, "air")
+            if self._uplink is not None:
+                sel.register(self._uplink.fileno, selectors.EVENT_READ,
+                             "uplink")
             deadline = time.monotonic() + _BEACON_TIMEOUT
             auth_sent = False
             while self.running and self.state != _STATE_DOWN:
-                frames = self._link.poll_frames(timeout=_SELECT_TIMEOUT)
-                for frame in frames:
-                    try:
-                        self._handle_frame(frame)
-                    except ValueError:
-                        self.malformed_frames += 1
+                for key, _events in sel.select(timeout=_SELECT_TIMEOUT):
+                    if key.data == "uplink":
+                        self._pump_uplink_to_air()
+                    else:
+                        for frame in self._link.poll_frames(timeout=0.0):
+                            try:
+                                self._handle_frame(frame)
+                            except ValueError:
+                                self.malformed_frames += 1
+                        self._pump_data_to_uplink()
                 if not auth_sent:
                     if self._beacon_event.is_set():
                         # Passive scan done: open-system auth (transaction 0).
@@ -260,6 +287,48 @@ class MockSTA:
         except Exception as exc:  # the loop must fail loudly, not silently
             if self.running:
                 self._record_error(exc)
+        finally:
+            sel.close()
+
+    def _pump_data_to_uplink(self):
+        """Bridged mode: hand decrypted air frames to the wired side."""
+        if self._uplink is None:
+            return
+        while True:
+            with self._lock:
+                if not self._data_queue:
+                    return
+                eth = self._data_queue.pop(0)
+            try:
+                self._uplink.send(eth)
+            except OSError as exc:
+                self._record_error(exc)
+                return
+            self.data_to_uplink += 1
+
+    def _pump_uplink_to_air(self):
+        """Bridged mode: send wired-side frames to the AP."""
+        assert self._uplink is not None
+        while self.running:
+            try:
+                eth = self._uplink.read()
+            except BlockingIOError:
+                return  # drained for this round
+            except (ConnectionClosed, OSError) as exc:
+                self._record_error(exc)
+                return
+            if self.state != _STATE_SECURED:
+                self.data_dropped += 1
+                continue
+            if len(eth) < 14:
+                self.malformed_frames += 1
+                continue
+            try:
+                self.send_ethernet(eth)
+            except OSError as exc:
+                self._record_error(exc)
+                return
+            self.data_from_uplink += 1
 
     def _next_seq(self) -> int:
         self._tx_seq = (self._tx_seq + 1) & 0xFFF
@@ -307,6 +376,15 @@ class MockSTA:
     def _handle_data(self, frame: bytes, fc: int, hdr: Dot11Header,
                      body: bytes):
         """AP -> STA user traffic: pick the key, replay-check, decrypt."""
+        if self._open_mode:
+            if fc & FCTL_PROTECTED:
+                self.data_dropped += 1  # open BSS carries plain frames only
+                return
+            with self._lock:
+                self._data_queue.append(body)
+            self.data_frames += 1
+            self._data_event.set()
+            return
         if not (fc & FCTL_PROTECTED) or self.state != _STATE_SECURED:
             self.data_dropped += 1
             return
@@ -351,13 +429,14 @@ class MockSTA:
                              f"status {parsed['status_code']}"))
             self.state = _STATE_DOWN
             return
-        # Open-system auth succeeded: associate with our RSN IE.
+        # Open-system auth succeeded: associate (RSN IE only if secured).
+        extra_ies = () if self._open_mode else ((EID_RSN, self.rsn_ie[2:]),)
         self._send_mgmt(
             STYPE_ASSOC_REQ,
             build_association_request(capability=self.capability,
                                       listen_interval=self.listen_interval,
                                       ssid=self.ssid, rates=self._rates,
-                                      extra_ies=((EID_RSN, self.rsn_ie[2:]),)))
+                                      extra_ies=extra_ies))
 
     def _handle_assoc_response(self, body: bytes):
         _cap, status, aid = _parse_assoc_resp(body)
@@ -367,6 +446,17 @@ class MockSTA:
             self.state = _STATE_DOWN
             return
         self.aid = aid
+        if self._open_mode:
+            # Open network: no key material follows association — the
+            # station is usable right away.
+            self.state = _STATE_SECURED
+            self._handshake_event.set()
+            return
+        if not any(eid == EID_RSN for eid, _payload in parse_ies(body[6:])):
+            self._record_error(
+                RuntimeError("association response carried no RSN IE"))
+            self.state = _STATE_DOWN
+            return
         self.state = _STATE_M1  # waiting for M1
 
     def _handle_deauth(self, reason: int):
