@@ -9,6 +9,15 @@ No release was tagged before 0.2.0; the pre-release development history
 (2026-10-22 .. 2026-12-11) is summarized under [Unreleased-era
 development](#pre-release-development-2026-10-22--2026-12-11).
 
+## [Unreleased]
+
+### Added
+
+- **End-to-end iperf3 test** (`tests/test_netns_wifi_iperf.py`): a real
+  iperf3 session between two rootless network-namespace endpoints
+  joined by the mock WPA2-PSK/CCMP air link, with a vendored static
+  iperf3 3.16 (`tests/data/iperf3`) for reproducible CI.
+
 ## [0.2.0] - 2026-12-12
 
 First packaged release. Minor bump from the pre-release series: the API

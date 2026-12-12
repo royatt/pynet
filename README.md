@@ -221,5 +221,8 @@ Full docs live in [docs/index.md](docs/index.md):
     ├── test_wifi_config.py
     ├── test_wifi_hooks.py
     ├── test_wifi_throughput.py   # marked `bench`
+    ├── test_netns_wifi_iperf.py  # e2e: iperf3 across netns pair over mock Wi-Fi
+    ├── iperf_child.py            # namespace child: TAP setup + exec iperf3
+    ├── data/iperf3               # vendored static iperf3 3.16 (x86_64)
     └── wifi_vectors.py     # Shared handshake/key vectors
 ```
