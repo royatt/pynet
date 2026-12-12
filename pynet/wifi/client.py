@@ -18,8 +18,9 @@ and a wired-side :class:`~pynet.wifi.uplink.Uplink` (both directions).
 
 Like the AP, lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`
 (daemon loop thread, idempotent ``stop()``, context manager).  Connect
-to a listening AP via ``socket_path=``, or take a pre-connected ``sock=``
-for socketpair e2e.
+to a listening AP via ``socket_path=``, an explicit ``transport=``
+(e.g. :class:`~pynet.wifi.transport.TcpTransport` for a kernel-TCP air
+link), or a pre-connected ``sock=`` for socketpair e2e.
 """
 import logging
 import os
@@ -67,6 +68,7 @@ from .frames import (
 from .handshake import build_m2, build_m4, verify_mic
 from .keys import build_rsn_ie, derive_pmk, derive_ptk
 from .role import AirSocket, ConnectionClosed, ReplayWindow, random_mac
+from .transport import Transport, UnixPathTransport
 from .uplink import Uplink
 
 _LOG = logging.getLogger(__name__)
@@ -101,13 +103,16 @@ class MockSTA:
                  addr: Optional[bytes] = None,
                  socket_path: Optional[str] = None,
                  sock: Optional[socket.socket] = None,
+                 transport: Optional[Transport] = None,
                  uplink: Optional[Uplink] = None,
                  rsn_ie: Optional[bytes] = None,
                  capability: int = 0x0011,
                  listen_interval: int = 0,
                  rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96)):
-        if (socket_path is None) == (sock is None):
-            raise ConfigError("provide exactly one of socket_path or sock")
+        sources = [s is not None for s in (socket_path, sock, transport)]
+        if sum(sources) != 1:
+            raise ConfigError(
+                "provide exactly one of socket_path, sock, or transport")
         if addr is not None and len(addr) != 6:
             raise ConfigError("station address must be 6 octets")
         self.ssid = ssid
@@ -115,6 +120,9 @@ class MockSTA:
         self._open_mode = passphrase is None  # open network: no RSN, no CCMP
         self.addr = addr if addr is not None else random_mac()
         self.socket_path = socket_path
+        self._transport = transport if transport is not None else (
+            UnixPathTransport(socket_path) if socket_path is not None
+            else None)
         self._sock_arg = sock
         self._uplink = uplink
         self.config = STAConfig(
@@ -170,13 +178,13 @@ class MockSTA:
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Connect (path mode) and start the loop thread."""
+        """Connect and start the loop thread."""
         try:
-            if self._sock_arg is not None:
-                self._link = AirSocket(self._sock_arg)
+            if self._transport is not None:
+                self._link = self._transport.connect()
             else:
-                assert self.socket_path is not None  # ctor: exactly one source
-                self._link = AirSocket.connect(self.socket_path)
+                assert self._sock_arg is not None  # ctor: exactly one source
+                self._link = AirSocket(self._sock_arg)
             self.running = True
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()

@@ -11,9 +11,11 @@ Lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`: ``start()``
 binds and listens synchronously (the socket path is live before ``start()``
 returns), a daemon thread runs a selectors loop, ``stop()`` is idempotent,
 and the first fatal loop error is recorded on :attr:`error` instead of
-dying silently.  A pre-connected socket (``socketpair`` end) can be passed
-via ``sock=`` for in-process e2e tests; otherwise ``socket_path=`` makes
-the AP a server that accepts one STA link per connection.
+dying silently.  The air link rides a :class:`~pynet.wifi.transport.Transport`:
+``socket_path=`` is the UNIX-domain shorthand, ``transport=`` takes an
+explicit one (e.g. :class:`~pynet.wifi.transport.TcpTransport` for a
+kernel-TCP air link), and a pre-connected ``socketpair`` end can be passed
+via ``sock=`` for in-process e2e tests.
 
 Once a station is secured, user traffic rides CCMP: STA->AP data frames
 are replay-checked and decrypted with the station's TK and bridged to the
@@ -75,6 +77,7 @@ from .frames import (
 from .handshake import build_m1, build_m3, replay_counter_bytes, verify_mic
 from .keys import build_rsn_ie, derive_gtk, derive_pmk, derive_ptk, parse_rsn_ie
 from .role import BROADCAST_ADDR, AirSocket, ConnectionClosed, StaSession, random_mac
+from .transport import Transport, UnixPathTransport
 from .uplink import Uplink
 
 _LOG = logging.getLogger(__name__)
@@ -114,6 +117,7 @@ class MockAP:
                  bssid: Optional[bytes] = None,
                  socket_path: Optional[str] = None,
                  sock: Optional[socket.socket] = None,
+                 transport: Optional[Transport] = None,
                  uplink: Optional[Uplink] = None,
                  beacon_interval: float = 0.1,
                  group_cipher: bytes = CIPHER_TKIP,
@@ -128,8 +132,10 @@ class MockAP:
                  random_bytes: Optional[bytes] = None,
                  rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96),
                  ds_params: int = 6):
-        if (socket_path is None) == (sock is None):
-            raise ConfigError("provide exactly one of socket_path or sock")
+        sources = [s is not None for s in (socket_path, sock, transport)]
+        if sum(sources) != 1:
+            raise ConfigError(
+                "provide exactly one of socket_path, sock, or transport")
         if len(ssid) > 32:
             raise ConfigError("SSID longer than 32 octets")
         if bssid is not None and len(bssid) != 6:
@@ -139,6 +145,9 @@ class MockAP:
         self._open_mode = passphrase is None  # open network: no RSN, no CCMP
         self.bssid = bssid if bssid is not None else random_mac()
         self.socket_path = socket_path
+        self._transport = transport if transport is not None else (
+            UnixPathTransport(socket_path) if socket_path is not None
+            else None)
         self._uplink = uplink
         self.rsn_ie = build_rsn_ie(group_cipher, pairwise, akms, capability)
         self._sock_arg = sock
@@ -161,7 +170,6 @@ class MockAP:
         self.error: Optional[BaseException] = None
         self._lock = threading.Lock()
         self._links: Dict[AirSocket, StaSession] = {}
-        self._listen_sock: Optional[socket.socket] = None
         self._fixed_link: Optional[AirSocket] = None
         self._thread: Optional[threading.Thread] = None
         self._tx_seq = 0
@@ -193,24 +201,15 @@ class MockAP:
     # ------------------------------------------------------------------
 
     def start(self) -> None:
-        """Bind/listen (path mode) and start the loop thread."""
+        """Bind/listen and start the loop thread."""
         try:
-            if self._sock_arg is not None:
+            if self._transport is not None:
+                self._transport.listen()
+            else:
+                assert self._sock_arg is not None  # ctor: exactly one source
                 self._fixed_link = AirSocket(self._sock_arg)
                 with self._lock:
                     self._links[self._fixed_link] = StaSession()
-            else:
-                assert self.socket_path is not None  # ctor: exactly one source
-                if os.path.exists(self.socket_path):
-                    try:
-                        os.unlink(self.socket_path)
-                    except OSError:
-                        pass
-                listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                listen.bind(self.socket_path)
-                listen.listen(5)
-                listen.setblocking(False)
-                self._listen_sock = listen
             self.running = True
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
@@ -219,17 +218,12 @@ class MockAP:
             raise
 
     def stop(self) -> None:
-        """Stop the loop and release sockets/path.  Idempotent."""
+        """Stop the loop and release sockets/transport.  Idempotent."""
         self.running = False
         if self._thread is not None:
             self._thread.join(timeout=_JOIN_TIMEOUT)
             self._thread = None
         self._shutdown_sockets()
-        if self.socket_path is not None and os.path.exists(self.socket_path):
-            try:
-                os.unlink(self.socket_path)
-            except OSError:
-                pass
 
     def _shutdown_sockets(self) -> None:
         with self._lock:
@@ -243,12 +237,8 @@ class MockAP:
         if self._fixed_link is not None:
             self._fixed_link.close()
             self._fixed_link = None
-        if self._listen_sock is not None:
-            try:
-                self._listen_sock.close()
-            except OSError:
-                pass
-            self._listen_sock = None
+        if self._transport is not None:
+            self._transport.close()
         self._close_inject_pipe()
 
     def __enter__(self) -> "MockAP":
@@ -289,8 +279,10 @@ class MockAP:
     def _run(self) -> None:
         sel = selectors.DefaultSelector()
         try:
-            if self._listen_sock is not None:
-                sel.register(self._listen_sock, selectors.EVENT_READ, "listen")
+            listen_sock = (self._transport.listen_sock
+                           if self._transport is not None else None)
+            if listen_sock is not None:
+                sel.register(listen_sock, selectors.EVENT_READ, "listen")
             elif self._fixed_link is not None:
                 sel.register(self._fixed_link.sock, selectors.EVENT_READ,
                              self._fixed_link)
@@ -323,14 +315,11 @@ class MockAP:
             sel.close()
 
     def _accept(self, sel: selectors.DefaultSelector) -> None:
-        listen = self._listen_sock
-        assert listen is not None  # path mode only; _sock_arg mode never calls this
+        assert self._transport is not None  # transport mode only
         try:
-            conn, _ = listen.accept()
+            link = self._transport.accept()
         except OSError:
             return  # would block or closing listener
-        conn.setblocking(False)
-        link = AirSocket(conn)
         with self._lock:
             self._links[link] = StaSession()
         sel.register(link.sock, selectors.EVENT_READ, link)
