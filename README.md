@@ -13,6 +13,7 @@
   - EtherIP (RFC 3378 Ethernet-in-IPv4 tunneling)
 - **Minimal UNIX Socket Client**: Communicates with `/tmp/firewall`, checking the 1-byte verdict prefix (`0x01` = valid, `0x00` = invalid) and the echoed frame.
 - **Built-in Mock Firewall**: Includes a mock TCP conntracker for testing before running against your friend's real C ELF.
+- **Mock Wi-Fi Toolkit**: A Python AP/STA speaking raw 802.11 frames (WPA2-PSK-CCMP or open) over UNIX sockets, so a QEMU guest running OpenWrt with a mocked Wi-Fi driver bridges through the real kernel stack — ≥10 Mbps, zero sudo (see below).
 
 ---
 
@@ -104,6 +105,50 @@ def test_full_session(tmp_path):
 
 ---
 
+## Wi-Fi Mock Toolkit (`pynet.wifi`)
+
+A mock AP/STA pair that speaks raw 802.11 frames over length-prefixed
+UNIX sockets.  Intended for exercising OpenWrt bridge mode in a QEMU
+guest with a user-built mocked Wi-Fi driver: everything above the MAC
+layer stays real kernel traffic, pynet only replaces the radio.
+
+- **Security**: WPA2-PSK-CCMP (hostap-exact 4-way handshake, key
+  derivation, AES-CCMP with kernel-style replay windows) and open BSSes.
+- **Roles**: `MockAP` (BSS + hub bridging to a TAP fd or socket-pair
+  uplink) and `MockSTA` (station + bridge mode); ≥10 Mbps sustained
+  in-process (`tests/test_wifi_throughput.py`).
+- **Wire contract**: the full protocol is specified for guest-driver
+  authors in [docs/wifi-mock-protocol.md](docs/wifi-mock-protocol.md).
+
+```python
+import socket
+import time
+
+from pynet.wifi.ap import MockAP
+from pynet.wifi.client import MockSTA
+from pynet.wifi.uplink import Uplink
+
+air_ap, air_sta = socket.socketpair()
+up_ap, up_wired = Uplink.pair()  # wired end; stands in for a pre-created TAP
+
+ap = MockAP(sock=air_ap, ssid=b"guest", passphrase="secret", uplink=up_ap)
+sta = MockSTA(sock=air_sta, ssid=b"guest", passphrase="secret",
+              addr=bytes.fromhex("0200000000bb"))
+ap.start()
+sta.start()
+assert sta.wait_handshake(5.0)  # association + 4-way handshake
+
+sta.send_ethernet(bytes.fromhex("02ab000000cd") + sta.addr
+                  + b"\x08\x00" + b"hi")
+time.sleep(0.1)
+print(up_wired.read())  # decrypted Ethernet frame on the wired side
+
+sta.stop()
+ap.stop()
+```
+
+---
+
 ## Directory Structure
 
 ```
@@ -119,9 +164,31 @@ def test_full_session(tmp_path):
 │   ├── mock_firewall.py    # Mock TCP conntracker daemon for /tmp/firewall
 │   ├── netns.py            # Unprivileged user/net namespace & TAP manager
 │   ├── _endpoint_child.py  # Fresh-interpreter child: namespace + TAP + endpoint sockets
-│   └── bridge.py           # Bi-directional packet bridge & stats
+│   ├── bridge.py           # Bi-directional packet bridge & stats
+│   └── wifi/               # Mock Wi-Fi toolkit (docs/wifi-mock-protocol.md)
+│       ├── frames.py       # 802.11 / EAPOL / air-framing codecs
+│       ├── crypto.py       # AES-CCMP, AES-KWP, PRF primitives
+│       ├── keys.py         # PMK/PTK/GTK derivation, RSN IE builders
+│       ├── handshake.py    # 4-way handshake builders + MIC verification
+│       ├── role.py         # Air frontend, sessions, replay window
+│       ├── ap.py           # MockAP: BSS + hub bridging
+│       ├── client.py       # MockSTA: station + bridge mode
+│       └── uplink.py       # Wired-side endpoint (TAP fd / socket pair)
+├── docs/
+│   └── wifi-mock-protocol.md  # Guest-driver wire contract
 └── tests/
     ├── test_headers.py
     ├── test_mock_firewall.py
-    └── test_full_tcp_session.py
+    ├── test_full_tcp_session.py
+    ├── test_failure_paths.py
+    ├── test_firewall_client.py
+    ├── test_wifi_frames.py
+    ├── test_wifi_crypto.py
+    ├── test_wifi_keys.py
+    ├── test_wifi_handshake.py
+    ├── test_wifi_ap.py
+    ├── test_wifi_data.py
+    ├── test_wifi_open.py
+    ├── test_wifi_throughput.py
+    └── wifi_vectors.py     # Shared handshake/key vectors
 ```
