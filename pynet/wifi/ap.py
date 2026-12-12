@@ -23,6 +23,7 @@ broadcast/multicast destinations, the per-station TK for unicast.  With
 ``passphrase=None`` the BSS is open: no RSN IE, no 4-way handshake, and
 plain (unencrypted) data frames in both directions.
 """
+import logging
 import os
 import selectors
 import socket
@@ -66,10 +67,13 @@ from .frames import (
     parse_key_body,
     unwrap_eapol_80211,
 )
+from ..errors import ConfigError, FrameError
 from .handshake import build_m1, build_m3, replay_counter_bytes, verify_mic
 from .keys import build_rsn_ie, derive_gtk, derive_pmk, derive_ptk, parse_rsn_ie
 from .role import BROADCAST_ADDR, AirSocket, ConnectionClosed, StaSession, random_mac
 from .uplink import Uplink
+
+_LOG = logging.getLogger(__name__)
 
 # 802.11 status codes used by the mock (hostap uses finer-grained ones;
 # the mock only needs "accepted" vs "rejected").
@@ -82,6 +86,15 @@ _REASON_CLASS2_FRAME = 3
 
 _SELECT_TIMEOUT = 0.05
 _JOIN_TIMEOUT = 3.0
+
+# Counter attributes exposed by :meth:`MockAP.stats`.
+_STAT_FIELDS = (
+    "beacons_sent", "auth_frames", "assoc_frames", "assoc_rejected",
+    "eapol_frames", "mic_failures", "replay_failures", "unexpected_eapol",
+    "data_dropped", "data_frames", "data_decrypt_failures",
+    "data_replay_failures", "air_to_uplink", "uplink_to_air",
+    "uplink_dropped", "malformed_frames", "handshakes_completed",
+)
 
 
 class _DropLink(Exception):
@@ -112,11 +125,11 @@ class MockAP:
                  rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96),
                  ds_params: int = 6):
         if (socket_path is None) == (sock is None):
-            raise ValueError("provide exactly one of socket_path or sock")
+            raise ConfigError("provide exactly one of socket_path or sock")
         if len(ssid) > 32:
-            raise ValueError("SSID longer than 32 octets")
+            raise ConfigError("SSID longer than 32 octets")
         if bssid is not None and len(bssid) != 6:
-            raise ValueError("BSSID must be 6 octets")
+            raise ConfigError("BSSID must be 6 octets")
         self.ssid = ssid
         self.passphrase = passphrase
         self._open_mode = passphrase is None  # open network: no RSN, no CCMP
@@ -246,6 +259,11 @@ class MockAP:
                     return session.snapshot()
         return None
 
+    def stats(self) -> Dict[str, int]:
+        """Snapshot of every counter as a plain dict copy."""
+        with self._lock:
+            return {name: getattr(self, name) for name in _STAT_FIELDS}
+
     def _record_error(self, exc: BaseException):
         with self._lock:
             if self.error is None:
@@ -302,6 +320,7 @@ class MockAP:
         with self._lock:
             self._links[link] = StaSession()
         sel.register(link.sock, selectors.EVENT_READ, link)
+        _LOG.debug("air link accepted")
 
     def _beacon_tick(self):
         now = time.monotonic()
@@ -318,7 +337,9 @@ class MockAP:
                 link.send(self._beacon_frame(dest))
                 self.beacons_sent += 1
             except OSError:
-                pass
+                # A station that leaves mid-beacon is normal; never fatal.
+                _LOG.debug("beacon send failed (station departing?)",
+                           exc_info=True)
 
     def _beacon_frame(self, dest: bytes) -> bytes:
         body = build_beacon(
@@ -373,7 +394,7 @@ class MockAP:
     def _handle_frame(self, link: AirSocket, session: StaSession,
                       frame: bytes):
         if len(frame) < 24:
-            raise ValueError("frame too short")
+            raise FrameError("frame too short")
         fc = int.from_bytes(frame[0:2], "little")
         hdr = Dot11Header.parse(frame)
         if not session.sta_addr:
@@ -416,7 +437,7 @@ class MockAP:
             self.data_dropped += 1
             return
         if len(body) < 8:
-            raise ValueError("data frame too short for a CCMP header")
+            raise FrameError("data frame too short for a CCMP header")
         pn = ccmp_header_to_pn(body[:8])
         if not session.rx_window.check_and_mark(int.from_bytes(pn, "big")):
             self.data_replay_failures += 1
@@ -671,6 +692,8 @@ class MockAP:
         session.secured = True
         session.expect = None
         self.handshakes_completed += 1
+        _LOG.info("4-way handshake complete with %s",
+                  session.sta_addr.hex(":"))
 
     def _send_eapol(self, link: AirSocket, session: StaSession,
                     eapol: bytes):
@@ -678,6 +701,8 @@ class MockAP:
                                    to_sta=True, seq=self._next_seq()))
 
     def _teardown(self, link: AirSocket, session: StaSession, reason: int):
+        _LOG.warning("tearing down %s: handshake failure (reason %d)",
+                     session.sta_addr.hex(":"), reason)
         try:
             self._send_mgmt(link, session, STYPE_DEAUTH,
                             build_deauth(reason))

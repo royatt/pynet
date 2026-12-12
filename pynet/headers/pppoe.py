@@ -1,6 +1,8 @@
 """PPPoE (RFC 2516) and PPP (RFC 1661) encapsulation."""
 import struct
 from typing import Tuple
+
+from ..errors import FrameError
 from .ethernet import ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETHERTYPE_PPPOE_SESSION
 
 PPP_PROTO_IPV4 = 0x0021
@@ -29,7 +31,7 @@ def encapsulate_pppoe(frame_bytes: bytes, session_id: int = 1, code: int = 0x00)
     Replaces ethertype with 0x8864, prepends PPPoE + PPP header before IP payload.
     """
     if len(frame_bytes) < 14:
-        raise ValueError("Invalid Ethernet frame length")
+        raise FrameError("Invalid Ethernet frame length")
 
     dst_mac = frame_bytes[0:6]
     src_mac = frame_bytes[6:12]
@@ -54,14 +56,14 @@ def decapsulate_pppoe(frame_bytes: bytes) -> Tuple[PPPoEHeader, bytes]:
     Decapsulate PPPoE from an Ethernet frame, restoring standard Ethernet II IP frame.
     """
     if len(frame_bytes) < 14 + 8:
-        raise ValueError("Frame too short for PPPoE encapsulation")
+        raise FrameError("Frame too short for PPPoE encapsulation")
 
     dst_mac = frame_bytes[0:6]
     src_mac = frame_bytes[6:12]
     ethertype = struct.unpack('!H', frame_bytes[12:14])[0]
 
     if ethertype != ETHERTYPE_PPPOE_SESSION:
-        raise ValueError(f"Expected PPPoE EtherType 0x8864, got 0x{ethertype:04x}")
+        raise FrameError(f"Expected PPPoE EtherType 0x8864, got 0x{ethertype:04x}")
 
     ver_type, code, session_id, pppoe_len, ppp_proto = struct.unpack('!BBHHH', frame_bytes[14:22])
     ip_payload = frame_bytes[22:]
@@ -69,7 +71,7 @@ def decapsulate_pppoe(frame_bytes: bytes) -> Tuple[PPPoEHeader, bytes]:
     # RFC 2516: the length field covers the PPP protocol field + payload.
     # A mismatch means a truncated, extended, or corrupted frame.
     if pppoe_len != len(ip_payload) + 2:
-        raise ValueError(
+        raise FrameError(
             f"PPPoE length field {pppoe_len} disagrees with frame payload ({len(ip_payload) + 2})")
 
     if ppp_proto == PPP_PROTO_IPV4:

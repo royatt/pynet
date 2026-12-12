@@ -2,6 +2,8 @@
 import struct
 import socket
 from typing import Tuple
+
+from ..errors import FrameError
 from .ethernet import mac_to_bytes, ETHERTYPE_IPV4
 
 IPPROTO_ETHERIP = 97
@@ -69,26 +71,26 @@ def decapsulate_etherip(tunnel_frame: bytes) -> Tuple[EtherIPHeader, bytes]:
     """Decapsulates an EtherIP frame and returns the inner Ethernet frame."""
     # Outer L2 (14) + Outer IP (20) + EtherIP (2) = 36 bytes min
     if len(tunnel_frame) < 36:
-        raise ValueError(f"Packet too short for EtherIP tunnel ({len(tunnel_frame)} < 36)")
+        raise FrameError(f"Packet too short for EtherIP tunnel ({len(tunnel_frame)} < 36)")
 
     outer_dst_mac = tunnel_frame[0:6]
     outer_src_mac = tunnel_frame[6:12]
     outer_ethertype = struct.unpack('!H', tunnel_frame[12:14])[0]
     if outer_ethertype != ETHERTYPE_IPV4:
-        raise ValueError(f"Outer EtherType must be IPv4 (0x0800), got 0x{outer_ethertype:04x}")
+        raise FrameError(f"Outer EtherType must be IPv4 (0x0800), got 0x{outer_ethertype:04x}")
 
     # Parse IP header
     ihl = (tunnel_frame[14] & 0x0F) * 4
     if ihl != 20:
-        raise ValueError(f"Outer IPv4 header must be 20 bytes (IHL=5), got {ihl}")
+        raise FrameError(f"Outer IPv4 header must be 20 bytes (IHL=5), got {ihl}")
     total_len = struct.unpack('!H', tunnel_frame[16:18])[0]
     if total_len != len(tunnel_frame) - 14:
-        raise ValueError(
+        raise FrameError(
             f"Outer IPv4 total length {total_len} disagrees with frame ({len(tunnel_frame) - 14})")
 
     ip_proto = tunnel_frame[23]
     if ip_proto != IPPROTO_ETHERIP:
-        raise ValueError(f"Expected IP protocol 97 (EtherIP), got {ip_proto}")
+        raise FrameError(f"Expected IP protocol 97 (EtherIP), got {ip_proto}")
 
     src_ip = socket.inet_ntoa(tunnel_frame[26:30])
     dst_ip = socket.inet_ntoa(tunnel_frame[30:34])

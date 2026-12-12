@@ -8,6 +8,16 @@ run WPA2-PSK-CCMP or open BSSes, bridge decrypted Ethernet to a wired
 in ``docs/wifi-mock-protocol.md``.
 """
 from . import ap, client, crypto, frames, handshake, keys, role, uplink
+from ..errors import (
+    ConfigError,
+    CryptoError,
+    FrameError,
+    HandshakeError,
+    PyNetError,
+    StateError,
+    TransportError,
+)
+from .role import ConnectionClosed
 
 __all__ = [
     'ap',
@@ -18,4 +28,12 @@ __all__ = [
     'keys',
     'role',
     'uplink',
+    'ConfigError',
+    'ConnectionClosed',
+    'CryptoError',
+    'FrameError',
+    'HandshakeError',
+    'PyNetError',
+    'StateError',
+    'TransportError',
 ]

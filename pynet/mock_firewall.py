@@ -5,6 +5,8 @@ import struct
 import threading
 from typing import Dict, Optional, Tuple
 
+from .errors import ConfigError, FrameError
+
 _ETHERTYPE_IPV4 = 0x0800
 _ETHERTYPE_IPV6 = 0x86DD
 _ETHERTYPE_VLAN = 0x8100
@@ -41,6 +43,13 @@ class MockFirewall:
         self._lock = threading.Lock()
         self._clients = set()
 
+    def stats(self) -> Dict[str, int]:
+        """Snapshot of the verdict counters as a plain dict copy."""
+        with self._lock:
+            return {"received_count": self.received_count,
+                    "valid_count": self.valid_count,
+                    "invalid_count": self.invalid_count}
+
     @staticmethod
     def _frame_length(data: bytes) -> int:
         """
@@ -49,7 +58,7 @@ class MockFirewall:
 
         Understands exactly the encodings pynet produces: plain Ethernet,
         802.1Q/Q-in-Q VLAN tag chains, PPPoE sessions, IPv4 and IPv6.
-        Raises ValueError on an ethertype it cannot frame.
+        Raises FrameError on an ethertype it cannot frame.
         """
         if len(data) < 14:
             return -1
@@ -66,7 +75,7 @@ class MockFirewall:
                 return -1
             total_ip = struct.unpack('!H', data[off + 2:off + 4])[0]
             if total_ip < 20:
-                raise ValueError(f"MockFirewall: bogus IPv4 total length {total_ip}")
+                raise FrameError(f"MockFirewall: bogus IPv4 total length {total_ip}")
             return off + total_ip
 
         if ethertype == _ETHERTYPE_IPV6:
@@ -83,7 +92,7 @@ class MockFirewall:
             # (including the 2-byte PPP protocol field) is pppoe_len.
             return off + 6 + pppoe_len
 
-        raise ValueError(f"MockFirewall: cannot frame ethertype 0x{ethertype:04x}")
+        raise FrameError(f"MockFirewall: cannot frame ethertype 0x{ethertype:04x}")
 
     def _extract_tcp(self, packet: bytes):
         """Extracts (src_ip, src_port, dst_ip, dst_port, syn, ack) unwrapping VLAN/PPPoE/EtherIP."""
@@ -231,7 +240,7 @@ class MockFirewall:
                     except OSError:
                         break
             else:
-                raise ValueError(f"Unsupported socket type: {self.sock_type}")
+                raise ConfigError(f"Unsupported socket type: {self.sock_type}")
         except Exception as e:
             if self.running:
                 self._record_error(e)  # shutdown-time OSErrors are expected, not errors

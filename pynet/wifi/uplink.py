@@ -18,6 +18,7 @@ import os
 import socket
 from typing import Optional, Tuple
 
+from ..errors import ConfigError
 from .role import ConnectionClosed
 
 __all__ = ["Uplink"]
@@ -31,7 +32,7 @@ class Uplink:
     def __init__(self, fd: Optional[int] = None,
                  sock: Optional[socket.socket] = None):
         if (fd is None) == (sock is None):
-            raise ValueError("provide exactly one of fd or sock")
+            raise ConfigError("provide exactly one of fd or sock")
         if fd is not None:
             self.fd = fd
             self.sock = None

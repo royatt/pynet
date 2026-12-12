@@ -2,6 +2,8 @@
 import struct
 from typing import Tuple
 
+from ..errors import FrameError
+
 ETHERTYPE_IPV4 = 0x0800
 ETHERTYPE_ARP = 0x0806
 ETHERTYPE_VLAN = 0x8100
@@ -14,7 +16,7 @@ def mac_to_bytes(mac_str: str) -> bytes:
     """Convert '02:00:00:00:00:01' to 6 bytes."""
     parts = mac_str.replace('-', ':').split(':')
     if len(parts) != 6:
-        raise ValueError(f"Invalid MAC address format: {mac_str}")
+        raise FrameError(f"Invalid MAC address format: {mac_str}")
     return bytes(int(p, 16) for p in parts)
 
 def bytes_to_mac(mac_bytes: bytes) -> str:
@@ -38,7 +40,7 @@ class EthernetFrame:
     @classmethod
     def unpack(cls, data: bytes) -> 'EthernetFrame':
         if len(data) < 14:
-            raise ValueError(f"Packet too short for Ethernet header ({len(data)} < 14)")
+            raise FrameError(f"Packet too short for Ethernet header ({len(data)} < 14)")
         dst_mac = data[0:6]
         src_mac = data[6:12]
         ethertype = struct.unpack('!H', data[12:14])[0]

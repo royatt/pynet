@@ -3,6 +3,8 @@ import os
 import socket
 from typing import Tuple
 
+from .errors import ConfigError, TransportError
+
 class FirewallClient:
     """
     Minimal UNIX socket client.
@@ -40,7 +42,7 @@ class FirewallClient:
                 self.sock.bind(self._local_dgram_path)
                 self.sock.connect(self.socket_path)
             else:
-                raise ValueError(f"Unsupported socket type: {self.sock_type}")
+                raise ConfigError(f"Unsupported socket type: {self.sock_type}")
         except BaseException:
             # Never leave a half-connected socket behind: a later send_packet()
             # would otherwise silently reuse it.
@@ -71,13 +73,13 @@ class FirewallClient:
             raise TimeoutError(
                 f"firewall {self.socket_path} timed out after {self.timeout}s") from e
         except OSError as e:
-            raise ConnectionError(
+            raise TransportError(
                 f"firewall {self.socket_path} socket failure: {e}") from e
 
         if not resp:
-            raise ConnectionError("Firewall closed connection or empty response")
+            raise TransportError("Firewall closed connection or empty response")
         if len(resp) != expected:
-            raise ConnectionError(
+            raise TransportError(
                 f"short firewall response: got {len(resp)} bytes, expected {expected}")
 
         return resp[0] == 0x01, resp[1:]
@@ -88,7 +90,7 @@ class FirewallClient:
         while len(buf) < n:
             chunk = self.sock.recv(n - len(buf))
             if not chunk:
-                raise ConnectionError("Firewall closed connection mid-response")
+                raise TransportError("Firewall closed connection mid-response")
             buf += chunk
         return bytes(buf)
 

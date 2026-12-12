@@ -7,6 +7,7 @@ import threading
 from typing import Optional, Tuple
 from dataclasses import dataclass
 
+from .errors import StateError, TransportError
 from .netns import spawn_rootless_endpoint, terminate_child, child_stderr_tail
 from .headers.pipeline import HeaderPipeline
 from .firewall_client import FirewallClient
@@ -120,14 +121,14 @@ class FirewallBridge:
             (client_stream, server_stream): standard Python stream sockets.
         """
         if self._srv_ctl is None or self._cli_ctl is None:
-            raise RuntimeError("bridge not started")
+            raise StateError("bridge not started")
 
         # Signal server to listen
         port_bytes = struct.pack('!H', port)
         try:
             self._srv_ctl.sendall(b'S' + port_bytes)
         except OSError as e:
-            raise ConnectionError(
+            raise TransportError(
                 f"cannot signal server endpoint ({self._child_diag(self._srv_proc)}): {e}") from e
         self._wait_ready(self._srv_ctl, self._srv_proc, "server", timeout)
 
@@ -135,7 +136,7 @@ class FirewallBridge:
         try:
             self._cli_ctl.sendall(b'C' + port_bytes)
         except OSError as e:
-            raise ConnectionError(
+            raise TransportError(
                 f"cannot signal client endpoint ({self._child_diag(self._cli_proc)}): {e}") from e
         self._wait_ready(self._cli_ctl, self._cli_proc, "client", timeout)
 
@@ -151,14 +152,14 @@ class FirewallBridge:
                 f"{who} endpoint not ready within {timeout}s "
                 f"({self._child_diag(proc)})") from None
         except OSError as e:
-            raise ConnectionError(
+            raise TransportError(
                 f"{who} control socket failure ({self._child_diag(proc)}): {e}") from e
         finally:
             ctl.settimeout(None)
 
         if resp != b'R':
             detail = "child exited during setup" if not resp else f"unexpected byte {resp!r}"
-            raise ConnectionError(f"{who} endpoint not ready: {detail} ({self._child_diag(proc)})")
+            raise TransportError(f"{who} endpoint not ready: {detail} ({self._child_diag(proc)})")
 
     @staticmethod
     def _child_diag(proc) -> str:
@@ -226,7 +227,7 @@ class FirewallBridge:
     def inject_raw(self, wire_packet: bytes) -> Tuple[bool, bytes]:
         """Directly inject a raw packet frame into the firewall UNIX socket."""
         if self._fw_client is None:
-            raise RuntimeError("bridge not started")
+            raise StateError("bridge not started")
         return self._fw_client.send_packet(wire_packet)
 
     def close(self):

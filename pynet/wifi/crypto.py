@@ -13,6 +13,7 @@ import hmac
 import struct
 
 from cryptography.hazmat.primitives import keywrap
+from ..errors import CryptoError, FrameError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 __all__ = [
@@ -46,17 +47,17 @@ def _validate_ccm_params(key: bytes, nonce: bytes, data_len: int,
                          aad: bytes, tag_len: int) -> int:
     """Validate CCM parameters and return the length-field size L."""
     if len(key) not in (16, 24, 32):
-        raise ValueError(f"AES key must be 16/24/32 octets, got {len(key)}")
+        raise CryptoError(f"AES key must be 16/24/32 octets, got {len(key)}")
     l = 15 - len(nonce)
     if not 2 <= l <= 8:
-        raise ValueError(f"nonce of {len(nonce)} octets gives L={l}, "
+        raise CryptoError(f"nonce of {len(nonce)} octets gives L={l}, "
                          f"outside the CCMP range (L must be 2..8)")
     if tag_len % 2 != 0 or not 4 <= tag_len <= 16:
-        raise ValueError(f"tag length {tag_len} must be even and 4..16")
+        raise CryptoError(f"tag length {tag_len} must be even and 4..16")
     if data_len >= 1 << (8 * l):
-        raise ValueError("message length does not fit the L field")
+        raise CryptoError("message length does not fit the L field")
     if len(aad) >= CCM_MAX_AAD_LEN:
-        raise ValueError(f"aad of {len(aad)} octets exceeds the CCM limit")
+        raise CryptoError(f"aad of {len(aad)} octets exceeds the CCM limit")
     return l
 
 
@@ -144,14 +145,14 @@ def ccm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes,
     :class:`ValueError` on malformed input or tag mismatch.
     """
     if len(ciphertext) < tag_len:
-        raise ValueError("ciphertext shorter than the tag")
+        raise CryptoError("ciphertext shorter than the tag")
     ct = ciphertext[:-tag_len]
     provided_tag = ciphertext[-tag_len:]
     _validate_ccm_params(key, nonce, len(ct), aad, tag_len)
     plaintext = _ccm_ctr(key, nonce, ct, aad)
     _, u = _ccm_mac(key, nonce, plaintext, aad, tag_len)
     if not hmac.compare_digest(provided_tag, u):
-        raise ValueError("CCM authentication failed (tag mismatch)")
+        raise CryptoError("CCM authentication failed (tag mismatch)")
     return plaintext
 
 
@@ -162,20 +163,20 @@ def ccm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes,
 def aes_key_wrap(key_encryption_key: bytes, plaintext: bytes) -> bytes:
     """RFC 3394 key wrap; ``plaintext`` must be >= 16 octets, multiple of 8."""
     if len(plaintext) % 8 != 0:
-        raise ValueError("RFC 3394 plaintext must be a multiple of 8 octets")
+        raise CryptoError("RFC 3394 plaintext must be a multiple of 8 octets")
     if len(plaintext) < 16:
-        raise ValueError("RFC 3394 plaintext must be at least 16 octets")
+        raise CryptoError("RFC 3394 plaintext must be at least 16 octets")
     return keywrap.aes_key_wrap(key_encryption_key, plaintext)
 
 
 def aes_key_unwrap(key_encryption_key: bytes, ciphertext: bytes) -> bytes:
     """RFC 3394 key unwrap; raises :class:`ValueError` on integrity failure."""
     if len(ciphertext) % 8 != 0:
-        raise ValueError("RFC 3394 ciphertext must be a multiple of 8 octets")
+        raise CryptoError("RFC 3394 ciphertext must be a multiple of 8 octets")
     try:
         return keywrap.aes_key_unwrap(key_encryption_key, ciphertext)
     except keywrap.InvalidUnwrap as exc:
-        raise ValueError("AES key unwrap integrity check failed") from exc
+        raise CryptoError("AES key unwrap integrity check failed") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +192,7 @@ def sha1_prf(key: bytes, label: bytes, data: bytes, out_len: int) -> bytes:
     full label||data — concatenated and truncated to ``out_len`` octets.
     """
     if out_len <= 0:
-        raise ValueError("out_len must be positive")
+        raise CryptoError("out_len must be positive")
     seed = label + data
     a = hmac.new(key, seed, "sha1").digest()
     out = bytearray()
@@ -215,11 +216,11 @@ def eapol_key_mic(kck: bytes, frame_with_zeroed_mic: bytes,
     on an empty KCK, mirroring hostap's failure path.
     """
     if len(kck) == 0:
-        raise ValueError("KCK is empty — cannot compute EAPOL-Key MIC")
+        raise CryptoError("KCK is empty — cannot compute EAPOL-Key MIC")
     if not 0 <= mic_len <= 16:
-        raise ValueError("mic_len must be 0..16")
+        raise CryptoError("mic_len must be 0..16")
     if len(frame_with_zeroed_mic) < 4:
-        raise ValueError("frame too short for an EAPOL header")
+        raise FrameError("frame too short for an EAPOL header")
     mac = hmac.new(kck, frame_with_zeroed_mic, "sha1").digest()
     return mac[:mic_len]
 
@@ -255,9 +256,9 @@ def ccmp_pn_to_header(pn: bytes, key_id: int = 0) -> bytes:
     header layout is ``[pn5, pn4, 0, 0x20|key_id<<6, pn3, pn2, pn1, pn0]``.
     """
     if len(pn) != 6:
-        raise ValueError("PN must be 6 octets")
+        raise CryptoError("PN must be 6 octets")
     if not 0 <= key_id <= 3:
-        raise ValueError("key id must be 0..3")
+        raise CryptoError("key id must be 0..3")
     return bytes([pn[5], pn[4], 0, 0x20 | (key_id << 6), pn[3], pn[2],
                   pn[1], pn[0]])
 
@@ -265,7 +266,7 @@ def ccmp_pn_to_header(pn: bytes, key_id: int = 0) -> bytes:
 def ccmp_header_to_pn(hdr: bytes) -> bytes:
     """Inverse of :func:`ccmp_pn_to_header` (kernel ``ccmp_hdr2pn``)."""
     if len(hdr) != 8:
-        raise ValueError("CCMP header must be 8 octets")
+        raise CryptoError("CCMP header must be 8 octets")
     return bytes([hdr[7], hdr[6], hdr[5], hdr[4], hdr[1], hdr[0]])
 
 
@@ -279,11 +280,11 @@ def ccmp_b0(frame_control: int, ta: bytes, pn: bytes,
     ``b0[8:14] = PN`` with ``pn[0]`` most significant.
     """
     if len(ta) != 6:
-        raise ValueError("TA must be 6 octets")
+        raise CryptoError("TA must be 6 octets")
     if len(pn) != 6:
-        raise ValueError("PN must be 6 octets")
+        raise CryptoError("PN must be 6 octets")
     if not 0 <= qos_tid <= 15:
-        raise ValueError("qos_tid must be 0..15")
+        raise CryptoError("qos_tid must be 0..15")
     b0 = bytearray(AES_BLOCK_LEN)
     b0[0] = 0x01
     b0[1] = (qos_tid & 0x0F) | (0x10 if _fc_is_mgmt(frame_control) else 0)
@@ -295,7 +296,7 @@ def ccmp_b0(frame_control: int, ta: bytes, pn: bytes,
 def ccmp_nonce(b0: bytes) -> bytes:
     """Derive the CCM nonce (octets 1..13 of B0)."""
     if len(b0) != AES_BLOCK_LEN:
-        raise ValueError("B0 must be 16 octets")
+        raise CryptoError("B0 must be 16 octets")
     return b0[1:14]
 
 
@@ -313,14 +314,14 @@ def ccmp_aad(frame_bytes: bytes, qos_tid: int = None) -> bytes:
     the fragment nibble.  ``frame_bytes`` must start at the 802.11 header.
     """
     if len(frame_bytes) < 24:
-        raise ValueError("frame too short for an 802.11 header")
+        raise FrameError("frame too short for an 802.11 header")
     fc = struct.unpack_from("<H", frame_bytes, 0)[0]
     a4_present = (fc & 0x0300) == 0x0300  # ToDS AND FromDS (WDS)
     is_qos = _fc_is_qos_data(fc)
     if qos_tid is None and is_qos:
         off = 24 + (6 if a4_present else 0)
         if len(frame_bytes) - off < 2:
-            raise ValueError("frame too short for the QoS control field")
+            raise FrameError("frame too short for the QoS control field")
         (qos_ctl,) = struct.unpack_from("<H", frame_bytes, off)
         qos_tid = qos_ctl & 0x0F
     if qos_tid is None:
@@ -349,7 +350,7 @@ def ccmp_aad(frame_bytes: bytes, qos_tid: int = None) -> bytes:
     pos = 22
     if a4_present:
         if len(frame_bytes) - 24 < 6:
-            raise ValueError("frame too short for addr4")
+            raise FrameError("frame too short for addr4")
         raw[pos:pos + 6] = frame_bytes[24:30]  # A4
         pos += 6
     if is_qos:
@@ -371,11 +372,11 @@ def ccmp_encrypt(key: bytes, tx_pkt: bytes, pn: bytes, ta: bytes,
     stream carries PN = 1; PN bookkeeping belongs to the caller.
     """
     if len(pn) != 6:
-        raise ValueError("PN must be 6 octets")
+        raise CryptoError("PN must be 6 octets")
     if len(ta) != 6:
-        raise ValueError("TA must be 6 octets")
+        raise CryptoError("TA must be 6 octets")
     if len(tx_pkt) < 24:
-        raise ValueError("frame too short for an 802.11 header")
+        raise FrameError("frame too short for an 802.11 header")
     fc, duration, a1, a2, a3, seq = struct.unpack_from("<HH6s6s6sH", tx_pkt, 0)
     a4_present = (fc & 0x0300) == 0x0300
     qos_tid = None
@@ -386,7 +387,7 @@ def ccmp_encrypt(key: bytes, tx_pkt: bytes, pn: bytes, ta: bytes,
         qos_tid = qos_ctl & 0x0F
     hdr_len = 24 + (6 if a4_present else 0) + (2 if qos_tid is not None else 0)
     if len(tx_pkt) <= hdr_len:
-        raise ValueError("CCMP requires a non-empty payload")
+        raise CryptoError("CCMP requires a non-empty payload")
     payload = tx_pkt[hdr_len:]
 
     aad = ccmp_aad(tx_pkt, qos_tid)
@@ -417,18 +418,18 @@ def ccmp_decrypt(key: bytes, rx_pkt: bytes, pn: bytes, ta: bytes,
     bit included), as the kernel does before handing the frame up.
     """
     if len(rx_pkt) < 24 + 8 + tag_len:
-        raise ValueError("frame too short for CCMP")
+        raise FrameError("frame too short for CCMP")
     fc, duration, a1, a2, a3, seq = struct.unpack_from("<HH6s6s6sH", rx_pkt, 0)
     a4_present = (fc & 0x0300) == 0x0300
     is_qos = _fc_is_qos_data(fc)
     qos_off = 24 + (6 if a4_present else 0) if is_qos else None
     ccmp_off = (24 + (6 if a4_present else 0) + (2 if is_qos else 0))
     if len(rx_pkt) < ccmp_off + 8 + tag_len:
-        raise ValueError("frame too short for CCMP")
+        raise FrameError("frame too short for CCMP")
     ccmp_hdr = rx_pkt[ccmp_off:ccmp_off + 8]
     body = rx_pkt[ccmp_off + 8:]
     if ccmp_header_to_pn(ccmp_hdr) != pn:
-        raise ValueError("CCMP header PN does not match the expected PN")
+        raise CryptoError("CCMP header PN does not match the expected PN")
     qos_tid = None
     if is_qos:
         (qos_ctl,) = struct.unpack_from("<H", rx_pkt, qos_off)

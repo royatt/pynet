@@ -28,6 +28,7 @@ the MIC separately against an independent reference).  Verification uses
 import hmac
 from typing import Optional
 
+from ..errors import HandshakeError
 from .crypto import aes_key_wrap, eapol_key_mic
 from .frames import (
     EID_VENDOR_SPECIFIC,
@@ -78,7 +79,7 @@ def build_m1(anonce: bytes, replay_counter: bytes,
     for 802.1X/OWE/SAE/FILS, so callers pass it explicitly when needed.
     """
     if len(anonce) != 32:
-        raise ValueError("ANonce must be 32 octets")
+        raise HandshakeError("ANonce must be 32 octets")
     if key_info is None:
         key_info = _M1_FLAGS | version
     return build_eapol_key_frame(
@@ -97,7 +98,7 @@ def build_m2(kck: Optional[bytes], snonce: bytes, replay_counter: bytes,
     reproduce the demo/legacy layout.
     """
     if len(snonce) != 32:
-        raise ValueError("SNonce must be 32 octets")
+        raise HandshakeError("SNonce must be 32 octets")
     if key_info is None:
         key_info = _M2_FLAGS | version
     frame = build_eapol_key_frame(
@@ -122,9 +123,9 @@ def build_m3(kck: Optional[bytes], kek: bytes, anonce: bytes,
     KEYID KDE, which hostap only does with ``use_ext_key_id`` set.
     """
     if len(anonce) != 32:
-        raise ValueError("ANonce must be 32 octets")
+        raise HandshakeError("ANonce must be 32 octets")
     if len(kek) not in (16, 24, 32):
-        raise ValueError("KEK must be 16/24/32 octets")
+        raise HandshakeError("KEK must be 16/24/32 octets")
     if key_info is None:
         key_info = _M3_FLAGS | version
 
@@ -168,7 +169,7 @@ def replay_counter_bytes(value: int) -> bytes:
     builders.
     """
     if not 0 <= value <= 0xFFFFFFFFFFFFFFFF:
-        raise ValueError("replay counter out of 64-bit range")
+        raise HandshakeError("replay counter out of 64-bit range")
     return value.to_bytes(8, "big")
 
 

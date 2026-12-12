@@ -1,17 +1,19 @@
 """802.1Q and 802.1ad (Q-in-Q) VLAN encapsulation."""
 import struct
 from typing import List, Tuple
+
+from ..errors import FrameError
 from .ethernet import ETHERTYPE_VLAN, ETHERTYPE_QINQ
 
 class VlanTag:
     """Represents an 802.1Q or 802.1ad VLAN tag."""
     def __init__(self, vid: int = 1, pcp: int = 0, dei: int = 0, tpid: int = ETHERTYPE_VLAN):
         if not (0 <= vid <= 4095):
-            raise ValueError(f"VLAN ID must be 0-4095, got {vid}")
+            raise FrameError(f"VLAN ID must be 0-4095, got {vid}")
         if not (0 <= pcp <= 7):
-            raise ValueError(f"PCP must be 0-7, got {pcp}")
+            raise FrameError(f"PCP must be 0-7, got {pcp}")
         if dei not in (0, 1):
-            raise ValueError(f"DEI must be 0 or 1, got {dei}")
+            raise FrameError(f"DEI must be 0 or 1, got {dei}")
         self.vid = vid
         self.pcp = pcp
         self.dei = dei
@@ -28,7 +30,7 @@ class VlanTag:
     def unpack(cls, data: bytes) -> Tuple['VlanTag', bytes]:
         """Unpack 4-byte VLAN tag and return (VlanTag, remaining_bytes)."""
         if len(data) < 4:
-            raise ValueError(f"Data too short for VLAN tag ({len(data)} < 4)")
+            raise FrameError(f"Data too short for VLAN tag ({len(data)} < 4)")
         tpid, tci = struct.unpack('!HH', data[:4])
         pcp = (tci >> 13) & 0x7
         dei = (tci >> 12) & 0x1
@@ -38,7 +40,7 @@ class VlanTag:
 def apply_vlan_tags(frame_bytes: bytes, tags: List[VlanTag]) -> bytes:
     """Insert one or more VLAN tags into a standard Ethernet frame."""
     if len(frame_bytes) < 14:
-        raise ValueError("Invalid Ethernet frame length")
+        raise FrameError("Invalid Ethernet frame length")
     if not tags:
         return frame_bytes
 
@@ -52,7 +54,7 @@ def apply_vlan_tags(frame_bytes: bytes, tags: List[VlanTag]) -> bytes:
 def strip_vlan_tags(frame_bytes: bytes) -> Tuple[List[VlanTag], bytes]:
     """Parse and strip all outer VLAN tags from an Ethernet frame."""
     if len(frame_bytes) < 14:
-        raise ValueError("Invalid Ethernet frame length")
+        raise FrameError("Invalid Ethernet frame length")
 
     dst_mac = frame_bytes[0:6]
     src_mac = frame_bytes[6:12]

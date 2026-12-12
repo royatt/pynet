@@ -12,6 +12,7 @@ lengths, key_info, key_length and PN-related fields are big-endian.
 import struct
 from typing import Dict, List, Optional, Tuple
 
+from ..errors import FrameError
 from ..headers.ethernet import bytes_to_mac, mac_to_bytes
 
 # ---------------------------------------------------------------------------
@@ -172,9 +173,9 @@ class Dot11Header:
                  seq_ctrl: int, addr4: Optional[bytes] = None,
                  qos_ctl: Optional[int] = None):
         if len(addr1) != 6 or len(addr2) != 6 or len(addr3) != 6:
-            raise ValueError("MAC addresses must be 6 bytes each")
+            raise FrameError("MAC addresses must be 6 bytes each")
         if addr4 is not None and len(addr4) != 6:
-            raise ValueError("addr4 must be 6 bytes")
+            raise FrameError("addr4 must be 6 bytes")
         self.frame_control = frame_control & 0xFFFF
         self.duration = duration & 0xFFFF
         self.addr1 = addr1
@@ -216,27 +217,27 @@ class Dot11Header:
             out += self.addr4
         if self.qos:
             if self.qos_ctl is None:
-                raise ValueError("QoS data frame requires a qos_ctl value")
+                raise FrameError("QoS data frame requires a qos_ctl value")
             out += struct.pack("<H", self.qos_ctl & 0xFFFF)
         return out
 
     @classmethod
     def parse(cls, buf: bytes, offset: int = 0) -> "Dot11Header":
         if len(buf) - offset < 24:
-            raise ValueError("frame too short for 802.11 header")
+            raise FrameError("frame too short for 802.11 header")
         fc, duration, a1, a2, a3, seq = struct.unpack_from("<HH6s6s6sH", buf,
                                                            offset)
         off = offset + 24
         a4 = None
         if has_a4(fc):
             if len(buf) - off < 6:
-                raise ValueError("frame too short for addr4")
+                raise FrameError("frame too short for addr4")
             a4 = buf[off:off + 6]
             off += 6
         qos = None
         if is_data_qos(fc):
             if len(buf) - off < 2:
-                raise ValueError("frame too short for QoS control")
+                raise FrameError("frame too short for QoS control")
             qos = struct.unpack_from("<H", buf, off)[0]
             off += 2
         return cls(fc, duration, a1, a2, a3, seq, a4, qos)
@@ -268,7 +269,7 @@ def build_data_frame(addr1: bytes, addr2: bytes, addr3: bytes,
     QoS data frame with the given 16-bit QoS control field (TID in bits 0-3).
     """
     if to_ds and from_ds:
-        raise ValueError("to_ds and from_ds are mutually exclusive")
+        raise FrameError("to_ds and from_ds are mutually exclusive")
     fc = FTYPE_DATA
     if qos_ctl is not None:
         fc |= STYPE_QOS_DATA
@@ -287,9 +288,9 @@ def build_data_frame(addr1: bytes, addr2: bytes, addr3: bytes,
 
 def build_ie(eid: int, payload: bytes) -> bytes:
     if not 0 <= eid <= 255:
-        raise ValueError("EID out of range")
+        raise FrameError("EID out of range")
     if len(payload) > 255:
-        raise ValueError("IE payload longer than 255 octets")
+        raise FrameError("IE payload longer than 255 octets")
     return bytes([eid, len(payload)]) + payload
 
 
@@ -464,18 +465,18 @@ def parse_deauth(body: bytes) -> Dict:
 
 def build_eapol_header(version: int, pkt_type: int, body_len: int) -> bytes:
     if body_len > 0xFFFF:
-        raise ValueError("EAPOL body too long")
+        raise FrameError("EAPOL body too long")
     return struct.pack("<BB", version, pkt_type) + struct.pack(">H", body_len)
 
 
 def parse_eapol_header(buf: bytes) -> Tuple[int, int, int]:
     """Return ``(version, type, body_len)`` for a full EAPOL frame."""
     if len(buf) < 4:
-        raise ValueError("frame too short for EAPOL header")
+        raise FrameError("frame too short for EAPOL header")
     version, pkt_type = struct.unpack_from("<BB", buf, 0)
     (body_len,) = struct.unpack_from(">H", buf, 2)
     if len(buf) < 4 + body_len:
-        raise ValueError("EAPOL body truncated")
+        raise FrameError("EAPOL body truncated")
     return version, pkt_type, body_len
 
 
@@ -540,11 +541,11 @@ def build_key_body(key_type: int, key_info: int, key_length: int,
     copied verbatim (no length prefix — see :func:`build_eapol_key_frame`).
     """
     if len(replay_counter) != 8:
-        raise ValueError("replay_counter must be 8 octets")
+        raise FrameError("replay_counter must be 8 octets")
     if len(nonce) != 32:
-        raise ValueError("key nonce must be 32 octets")
+        raise FrameError("key nonce must be 32 octets")
     if len(key_mic) > WPA_KEY_MIC_LEN:
-        raise ValueError("key MIC longer than 16 octets")
+        raise FrameError("key MIC longer than 16 octets")
     key_iv = (key_iv + b"\x00" * 16)[:16]
     key_rsc = (key_rsc + b"\x00" * 8)[:8]
     key_id = (key_id + b"\x00" * 8)[:8]
@@ -564,7 +565,7 @@ def parse_key_body(body: bytes) -> Dict:
     Raises ValueError if the body is shorter than the fixed 77-octet portion.
     """
     if len(body) < WPA_KEY_BODY_FIXED_LEN:
-        raise ValueError("EAPOL-Key body too short")
+        raise FrameError("EAPOL-Key body too short")
     key_type = body[0]
     key_info, key_length = struct.unpack_from(">HH", body, 1)
     replay, nonce, key_iv, key_rsc, key_id = struct.unpack_from(
@@ -610,7 +611,7 @@ AIR_FRAME_PREFIX_LEN = 4
 def pack_air_frame(frame: bytes) -> bytes:
     """Length-prefix one 802.11 frame for the air socket."""
     if len(frame) > MAX_AIR_FRAME_LEN:
-        raise ValueError(f"frame of {len(frame)} octets exceeds air limit")
+        raise FrameError(f"frame of {len(frame)} octets exceeds air limit")
     return struct.pack(">I", len(frame)) + frame
 
 
@@ -633,7 +634,7 @@ class AirDecoder:
         while len(self._buf) >= AIR_FRAME_PREFIX_LEN:
             (n,) = struct.unpack_from(">I", self._buf, 0)
             if n == 0 or n > MAX_AIR_FRAME_LEN:
-                raise ValueError(f"invalid air frame length {n}")
+                raise FrameError(f"invalid air frame length {n}")
             if len(self._buf) < AIR_FRAME_PREFIX_LEN + n:
                 break
             frames.append(bytes(self._buf[AIR_FRAME_PREFIX_LEN:

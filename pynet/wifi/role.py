@@ -12,6 +12,7 @@ import threading
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 
+from ..errors import TransportError
 from .frames import AirDecoder, pack_air_frame
 
 __all__ = [
@@ -36,7 +37,7 @@ def random_mac() -> bytes:
     return bytes(b)
 
 
-class ConnectionClosed(ConnectionError):
+class ConnectionClosed(TransportError):
     """Raised when the peer of an :class:`AirSocket` goes away."""
 
 

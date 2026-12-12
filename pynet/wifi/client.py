@@ -21,12 +21,13 @@ Like the AP, lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`
 to a listening AP via ``socket_path=``, or take a pre-connected ``sock=``
 for socketpair e2e.
 """
+import logging
 import os
 import selectors
 import socket
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .crypto import aes_key_unwrap, ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
@@ -60,12 +61,22 @@ from .frames import (
 )
 from .handshake import build_m2, build_m4, verify_mic
 from .keys import build_rsn_ie, derive_pmk, derive_ptk
+from ..errors import ConfigError, FrameError, StateError
 from .role import AirSocket, ConnectionClosed, ReplayWindow, random_mac
 from .uplink import Uplink
+
+_LOG = logging.getLogger(__name__)
 
 _SELECT_TIMEOUT = 0.05
 _JOIN_TIMEOUT = 3.0
 _BEACON_TIMEOUT = 5.0
+
+# Counter attributes exposed by :meth:`MockSTA.stats`.
+_STAT_FIELDS = (
+    "data_frames", "data_decrypt_failures", "data_replay_failures",
+    "data_dropped", "data_to_uplink", "data_from_uplink",
+    "malformed_frames",
+)
 
 # State machine: auth -> assoc -> m1 (waiting for M1) -> m3 (waiting for
 # M3) -> secured; "down" on deauth/rejection.
@@ -92,9 +103,9 @@ class MockSTA:
                  listen_interval: int = 0,
                  rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96)):
         if (socket_path is None) == (sock is None):
-            raise ValueError("provide exactly one of socket_path or sock")
+            raise ConfigError("provide exactly one of socket_path or sock")
         if addr is not None and len(addr) != 6:
-            raise ValueError("station address must be 6 octets")
+            raise ConfigError("station address must be 6 octets")
         self.ssid = ssid
         self.passphrase = passphrase
         self._open_mode = passphrase is None  # open network: no RSN, no CCMP
@@ -203,6 +214,11 @@ class MockSTA:
         self.deauth_reason = reason
         self.state = _STATE_DOWN
 
+    def stats(self) -> Dict[str, int]:
+        """Snapshot of every counter as a plain dict copy."""
+        with self._lock:
+            return {name: getattr(self, name) for name in _STAT_FIELDS}
+
     # ------------------------------------------------------------------
     # secured data path
     # ------------------------------------------------------------------
@@ -216,10 +232,10 @@ class MockSTA:
         and ``ValueError`` on frames too short to carry MAC addresses.
         """
         if self.state != _STATE_SECURED:
-            raise RuntimeError("station is not secured")
+            raise StateError("station is not secured")
         assert self._link is not None and self.ap_addr
         if len(eth) < 14:
-            raise ValueError("Ethernet frame too short")
+            raise FrameError("Ethernet frame too short")
         # ToDS infrastructure addressing: A1=BSSID, A2=SA, A3=DA.
         plain = build_data_frame(self.ap_addr, self.addr, eth[0:6], eth,
                                  seq=self._next_seq(), to_ds=True,
@@ -354,7 +370,7 @@ class MockSTA:
 
     def _handle_frame(self, frame: bytes):
         if len(frame) < 24:
-            raise ValueError("frame too short")
+            raise FrameError("frame too short")
         fc = int.from_bytes(frame[0:2], "little")
         hdr = Dot11Header.parse(frame)
         if not self.ap_addr:
@@ -401,7 +417,7 @@ class MockSTA:
             self.data_dropped += 1
             return
         if len(body) < 8:
-            raise ValueError("data frame too short for a CCMP header")
+            raise FrameError("data frame too short for a CCMP header")
         pn = ccmp_header_to_pn(body[:8])
         if not window.check_and_mark(int.from_bytes(pn, "big")):
             self.data_replay_failures += 1
@@ -447,7 +463,7 @@ class MockSTA:
         _cap, status, aid = _parse_assoc_resp(body)
         if status != 0:
             self._record_error(
-                RuntimeError(f"association rejected: status {status}"))
+                StateError(f"association rejected: status {status}"))
             self.state = _STATE_DOWN
             return
         self.aid = aid
@@ -456,15 +472,17 @@ class MockSTA:
             # station is usable right away.
             self.state = _STATE_SECURED
             self._handshake_event.set()
+            _LOG.info("associated on open BSS %s", self.ap_addr.hex(":"))
             return
         if not any(eid == EID_RSN for eid, _payload in parse_ies(body[6:])):
             self._record_error(
-                RuntimeError("association response carried no RSN IE"))
+                StateError("association response carried no RSN IE"))
             self.state = _STATE_DOWN
             return
         self.state = _STATE_M1  # waiting for M1
 
     def _handle_deauth(self, reason: int):
+        _LOG.warning("deauthenticated by AP (reason %d)", reason)
         self.deauth_reason = reason
         self.state = _STATE_DOWN
 
@@ -504,7 +522,7 @@ class MockSTA:
         gtk = self._extract_group_key(kb["key_data"])
         if gtk is None:
             self._record_error(
-                RuntimeError("M3 key data carried no GROUPKEY KDE"))
+                FrameError("M3 key data carried no GROUPKEY KDE"))
             self.state = _STATE_DOWN
             return
         self.gtk = gtk
@@ -512,6 +530,8 @@ class MockSTA:
         self._send_eapol(build_m4(self.kck, kb["replay_counter"]))
         self.state = _STATE_SECURED
         self._handshake_event.set()
+        _LOG.info("4-way handshake complete with %s",
+                  self.ap_addr.hex(":"))
 
     def _extract_group_key(self, key_data: bytes) -> Optional[bytes]:
         """Unwrap KWP key data and pull the GTK out of the GROUPKEY KDE."""
@@ -529,7 +549,7 @@ class MockSTA:
 def _parse_assoc_resp(body: bytes) -> Tuple[int, int, int]:
     """Return ``(capability, status, aid)`` from an association response."""
     if len(body) < 6:
-        raise ValueError("association response too short")
+        raise FrameError("association response too short")
     cap = int.from_bytes(body[0:2], "little")
     status = int.from_bytes(body[2:4], "little")
     aid = int.from_bytes(body[4:6], "little")

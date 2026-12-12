@@ -18,6 +18,7 @@ from typing import Optional, Sequence, Tuple
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from ..errors import CryptoError, FrameError
 from .crypto import sha1_prf
 from .frames import (
     AKM_PSK,
@@ -77,11 +78,11 @@ def derive_ptk(pmk: bytes, aa: bytes, spa: bytes, anonce: bytes,
     nonce pair.
     """
     if len(pmk) == 0:
-        raise ValueError("PMK is empty")
+        raise CryptoError("PMK is empty")
     if len(aa) != 6 or len(spa) != 6:
-        raise ValueError("addresses must be 6 octets")
+        raise CryptoError("addresses must be 6 octets")
     if len(anonce) != NONCE_LEN or len(snonce) != NONCE_LEN:
-        raise ValueError("nonces must be 32 octets")
+        raise CryptoError("nonces must be 32 octets")
     if aa < spa:
         addr_seed = aa + spa
     else:
@@ -125,20 +126,20 @@ def derive_gtk(gmk: bytes, addr: bytes, gnonce: bytes, gtk_len: int = 16,
     no default either).
     """
     if len(addr) != 6:
-        raise ValueError("addr must be 6 octets")
+        raise CryptoError("addr must be 6 octets")
     if len(gnonce) != NONCE_LEN:
-        raise ValueError("gnonce must be 32 octets")
+        raise CryptoError("gnonce must be 32 octets")
     if not 0 < gtk_len <= 64:
-        raise ValueError("gtk_len must be 1..64")
+        raise CryptoError("gtk_len must be 1..64")
     if time_bytes is None:
         time_bytes = ntptime_bytes()
     if len(time_bytes) != 8:
-        raise ValueError("time_bytes must be 8 octets")
+        raise CryptoError("time_bytes must be 8 octets")
     if random_bytes is None:
         import os
         random_bytes = os.urandom(gtk_len)
     if len(random_bytes) > gtk_len:
-        raise ValueError("random_bytes longer than gtk_len")
+        raise CryptoError("random_bytes longer than gtk_len")
     seed = bytearray(78)
     seed[0:6] = addr
     seed[6:38] = gnonce
@@ -152,9 +153,9 @@ def compute_pmkid(pmk: bytes, aa: bytes, spa: bytes) -> bytes:
     import hmac
 
     if len(aa) != 6 or len(spa) != 6:
-        raise ValueError("addresses must be 6 octets")
+        raise CryptoError("addresses must be 6 octets")
     if len(pmk) == 0:
-        raise ValueError("PMK is empty")
+        raise CryptoError("PMK is empty")
     mac = hmac.new(pmk, PMK_NAME_LABEL + aa + spa, "sha1").digest()
     return mac[:16]
 
@@ -180,7 +181,7 @@ def build_rsn_ie(group_cipher: bytes = CIPHER_TKIP,
     """
     for sel in (group_cipher, *pairwise, *akms):
         if len(sel) != 4:
-            raise ValueError("RSN selectors must be 4 octets")
+            raise FrameError("RSN selectors must be 4 octets")
     payload = struct.pack("<H", 1)  # version
     payload += group_cipher
     payload += struct.pack("<H", len(pairwise))
@@ -194,7 +195,7 @@ def build_rsn_ie(group_cipher: bytes = CIPHER_TKIP,
         payload += struct.pack("<H", len(pmkids))
         for pmkid in pmkids:
             if len(pmkid) != 16:
-                raise ValueError("PMKID must be 16 octets")
+                raise FrameError("PMKID must be 16 octets")
             payload += pmkid
     return build_ie(EID_RSN, payload)
 
@@ -207,20 +208,20 @@ def parse_rsn_ie(payload: bytes) -> dict:
     """
     need = 2 + 4 + 2 + 4 + 2  # version + group + pairwise count + 1 + akm count
     if len(payload) < need:
-        raise ValueError("RSN IE too short")
+        raise FrameError("RSN IE too short")
     off = 0
     (version,) = struct.unpack_from("<H", payload, off); off += 2
     if version != 1:
-        raise ValueError(f"unsupported RSN version {version}")
+        raise FrameError(f"unsupported RSN version {version}")
     group = payload[off:off + 4]; off += 4
     (n_pair,) = struct.unpack_from("<H", payload, off); off += 2
     if n_pair < 1 or off + 4 * n_pair > len(payload):
-        raise ValueError("bad pairwise cipher count")
+        raise FrameError("bad pairwise cipher count")
     pairwise = [payload[off + 4 * i:off + 4 * (i + 1)] for i in range(n_pair)]
     off += 4 * n_pair
     (n_akm,) = struct.unpack_from("<H", payload, off); off += 2
     if n_akm < 1 or off + 4 * n_akm > len(payload):
-        raise ValueError("bad AKM count")
+        raise FrameError("bad AKM count")
     akms = [payload[off + 4 * i:off + 4 * (i + 1)] for i in range(n_akm)]
     off += 4 * n_akm
     capability = 0
@@ -234,7 +235,7 @@ def parse_rsn_ie(payload: bytes) -> dict:
                           for i in range(n_pmkid)]
                 off += 16 * n_pmkid
     if off != len(payload):
-        raise ValueError("RSN IE has trailing garbage")
+        raise FrameError("RSN IE has trailing garbage")
     return {"version": version, "group_cipher": group, "pairwise": pairwise,
             "akms": akms, "capability": capability, "pmkids": pmkids}
 
@@ -246,7 +247,7 @@ def build_group_key_kde(gtk: bytes, key_index: int = 0) -> bytes:
     gtk.  ``len`` counts selector(4) + data + extra(2) = 6 + len(gtk).
     """
     if not 0 <= key_index <= 3:
-        raise ValueError("key index must be 0..3")
+        raise FrameError("key index must be 0..3")
     data = bytes([key_index & 0x03, 0]) + gtk
     body = KEYDATA_GROUP_KEY + data
     return build_ie(EID_VENDOR_SPECIFIC, body)
@@ -255,7 +256,7 @@ def build_group_key_kde(gtk: bytes, key_index: int = 0) -> bytes:
 def build_pmkid_kde(pmkid: bytes) -> bytes:
     """Vendor-specific EID 221 PMKID KDE (16-octet PMKID, no count byte)."""
     if len(pmkid) != 16:
-        raise ValueError("PMKID must be 16 octets")
+        raise FrameError("PMKID must be 16 octets")
     body = KEYDATA_PMKID + pmkid
     return build_ie(EID_VENDOR_SPECIFIC, body)
 

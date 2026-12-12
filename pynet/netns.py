@@ -8,6 +8,8 @@ import array
 import subprocess
 from typing import Tuple
 
+from .errors import StateError
+
 _CHILD_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_endpoint_child.py')
 
 # Generous bound for namespace setup + ip-tool configuration. A healthy child
@@ -32,7 +34,7 @@ def _recv_fd(sock: socket.socket, timeout: float) -> int:
             fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % struct.calcsize('i'))])
             if fds:
                 return fds[0]
-    raise RuntimeError("child closed the control socket during setup")
+    raise StateError("child closed the control socket during setup")
 
 
 def child_stderr_tail(proc: subprocess.Popen) -> str:
@@ -121,7 +123,7 @@ def spawn_rootless_endpoint(name: str,
         p_ctl.close()
         p_data.close()
         if detail:
-            raise RuntimeError(f"endpoint setup failed (child stderr): {detail}") from None
+            raise StateError(f"endpoint setup failed (child stderr): {detail}") from None
         raise
 
     return proc, p_ctl, p_data, tap_fd
