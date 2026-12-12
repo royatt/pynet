@@ -1,5 +1,5 @@
 """pynet: rootless full-session network testing harness + mock Wi-Fi toolkit."""
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .bridge import BridgeStats, FirewallBridge
 from .errors import (

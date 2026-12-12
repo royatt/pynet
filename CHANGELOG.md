@@ -9,14 +9,29 @@ No release was tagged before 0.2.0; the pre-release development history
 (2026-10-22 .. 2026-12-11) is summarized under [Unreleased-era
 development](#pre-release-development-2026-10-22--2026-12-11).
 
-## [Unreleased]
+### Fixed
+
+- **Test stability**: `test_open_sta_against_secured_ap_rejected` now
+  waits for the STA to *process* the association rejection instead of
+  only the AP-side counter (the two are racy); the `bench` throughput
+  tests sample `/proc/stat` and drop to a low Mbps floor under CPU
+  contention (delivery/correctness assertions unchanged).
+
+## [0.3.0] - 2026-12-12
 
 ### Added
 
 - **End-to-end iperf3 test** (`tests/test_netns_wifi_iperf.py`): a real
   iperf3 session between two rootless network-namespace endpoints
   joined by the mock WPA2-PSK/CCMP air link, with a vendored static
-  iperf3 3.16 (`tests/data/iperf3`) for reproducible CI.
+  iperf3 3.16 (`tests/data/iperf3`, provenance in `tests/data/README.md`)
+  for reproducible CI.
+- **Dev tooling in-repo**: `tools/smoke_wifi_ap.py` (AP/STA handshake
+  diagnostics) and `tools/smoke_tutorial.py` (executes every
+  docs/tutorial.md snippet) replace the out-of-repo smoke scripts;
+  `tools/gen_wifi_vectors.py` no longer defaults to machine-local paths.
+- **Demo docs**: README "Try it" section; e2e/smoke commands added to
+  docs/index.md, docs/tutorial.md, and docs/architecture.md.
 
 ## [0.2.0] - 2026-12-12
 
