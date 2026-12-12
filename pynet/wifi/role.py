@@ -26,6 +26,7 @@ __all__ = [
 _RECV_CHUNK = 65536
 BROADCAST_ADDR = b"\xff" * 6
 _WINDOW_BITS = 64  # kernel ieee80211 replay check: 64-packet sliding window
+_SEND_TIMEOUT = 5.0  # max seconds a blocked air-link send waits for room
 
 
 def random_mac() -> bytes:
@@ -118,10 +119,28 @@ class AirSocket:
         return self._decoder.pending
 
     def send(self, frame: bytes) -> None:
-        """Frame one 802.11 frame and write it to the link."""
+        """Frame one 802.11 frame and write it to the link.
+
+        The socket is non-blocking, so a full send buffer waits for
+        writability (bounded by ``_SEND_TIMEOUT``) and resumes at the
+        exact offset — ``sendall`` would leave a partial frame behind on
+        a would-block, corrupting the length-prefixed stream.
+        """
         data = pack_air_frame(frame)
         with self._send_lock:
-            self.sock.sendall(data)
+            view = memoryview(data)
+            while view:
+                try:
+                    sent = self.sock.send(view)
+                except BlockingIOError:
+                    sent = 0
+                if sent == 0:
+                    _, writable, _ = select.select(
+                        [], [self.sock], [], _SEND_TIMEOUT)
+                    if not writable:
+                        raise ConnectionClosed("air link send timed out")
+                    continue
+                view = view[sent:]
 
     def poll_frames(self, timeout: float = 0.0) -> List[bytes]:
         """Return every air frame that arrived within ``timeout``.

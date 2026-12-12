@@ -433,7 +433,13 @@ class MockAP:
         if self._uplink is None:
             self.data_dropped += 1  # nowhere to forward
             return
-        self._uplink.send(eth)
+        try:
+            self._uplink.send(eth)
+        except OSError:
+            # Wired side full: drop the frame and keep serving the BSS
+            # rather than letting backpressure kill the loop thread.
+            self.data_dropped += 1
+            return
         self.air_to_uplink += 1
 
     # ------------------------------------------------------------------

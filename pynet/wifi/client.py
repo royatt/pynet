@@ -301,6 +301,11 @@ class MockSTA:
                 eth = self._data_queue.pop(0)
             try:
                 self._uplink.send(eth)
+            except BlockingIOError:
+                # Wired side full: put the frame back and retry next round.
+                with self._lock:
+                    self._data_queue.insert(0, eth)
+                return
             except OSError as exc:
                 self._record_error(exc)
                 return
