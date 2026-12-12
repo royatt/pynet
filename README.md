@@ -156,6 +156,17 @@ ap.stop()
 
 ---
 
+## Documentation
+
+Full docs live in [docs/index.md](docs/index.md):
+
+- [docs/tutorial.md](docs/tutorial.md) — firewall harness + Wi-Fi toolkit walkthroughs.
+- [docs/architecture.md](docs/architecture.md) — module map and design decisions.
+- [docs/wifi-mock-protocol.md](docs/wifi-mock-protocol.md) — air-interface wire contract for guest drivers.
+- [CHANGELOG.md](CHANGELOG.md) — release history.
+
+---
+
 ## Directory Structure
 
 ```
@@ -167,28 +178,38 @@ ap.stop()
 │   │   ├── pppoe.py        # PPPoE (RFC 2516) & PPP (RFC 1661)
 │   │   ├── etherip.py      # EtherIP (RFC 3378)
 │   │   └── pipeline.py     # Pluggable encapsulation pipeline
+│   ├── errors.py           # PyNetError hierarchy (+ builtin aliases)
+│   ├── hooks.py            # HookRegistry (Wi-Fi event fan-out)
 │   ├── firewall_client.py  # Minimal UNIX socket client
 │   ├── mock_firewall.py    # Mock TCP conntracker daemon for /tmp/firewall
 │   ├── netns.py            # Unprivileged user/net namespace & TAP manager
 │   ├── _endpoint_child.py  # Fresh-interpreter child: namespace + TAP + endpoint sockets
 │   ├── bridge.py           # Bi-directional packet bridge & stats
+│   ├── cli.py              # `pynet` CLI: version / selftest / bench
 │   └── wifi/               # Mock Wi-Fi toolkit (docs/wifi-mock-protocol.md)
 │       ├── frames.py       # 802.11 / EAPOL / air-framing codecs
 │       ├── crypto.py       # AES-CCMP, AES-KWP, PRF primitives
 │       ├── keys.py         # PMK/PTK/GTK derivation, RSN IE builders
 │       ├── handshake.py    # 4-way handshake builders + MIC verification
 │       ├── role.py         # Air frontend, sessions, replay window
+│       ├── transport.py    # Transport seam: UNIX path / kernel TCP
+│       ├── config.py       # APConfig / STAConfig dataclasses
 │       ├── ap.py           # MockAP: BSS + hub bridging
 │       ├── client.py       # MockSTA: station + bridge mode
 │       └── uplink.py       # Wired-side endpoint (TAP fd / socket pair)
 ├── docs/
+│   ├── index.md            # Docs hub
+│   ├── tutorial.md         # Getting-started walkthroughs
+│   ├── architecture.md     # Module map + design decisions
 │   └── wifi-mock-protocol.md  # Guest-driver wire contract
+├── CHANGELOG.md
 └── tests/
     ├── test_headers.py
     ├── test_mock_firewall.py
+    ├── test_firewall_client.py
     ├── test_full_tcp_session.py
     ├── test_failure_paths.py
-    ├── test_firewall_client.py
+    ├── test_properties.py    # hypothesis property tests
     ├── test_wifi_frames.py
     ├── test_wifi_crypto.py
     ├── test_wifi_keys.py
@@ -196,6 +217,9 @@ ap.stop()
     ├── test_wifi_ap.py
     ├── test_wifi_data.py
     ├── test_wifi_open.py
-    ├── test_wifi_throughput.py
+    ├── test_wifi_transport.py
+    ├── test_wifi_config.py
+    ├── test_wifi_hooks.py
+    ├── test_wifi_throughput.py   # marked `bench`
     └── wifi_vectors.py     # Shared handshake/key vectors
 ```
