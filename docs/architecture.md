@@ -224,10 +224,11 @@ nothing logs at WARNING+ during normal operation.
 | Transport/config/hooks | `test_wifi_transport.py`, `test_wifi_config.py`, `test_wifi_hooks.py` |
 | Throughput | `test_wifi_throughput.py` (marked `bench`) |
 | Properties | `test_properties.py` (hypothesis: CCM round-trip/tamper, key wrap, PRF, PN↔header, mgmt builders, RSN IE, key determinism, replay window, byte-by-byte air decoder) |
+| End-to-end Wi-Fi + netns | `test_netns_wifi_iperf.py` (real iperf3 between two rootless netns across the mock air link; skips without userns, TAP, iproute2, or iperf3) |
 
-Plus two out-of-suite gates: `pynet selftest` (installed-package
-handshake check) and the `/tmp/opencode` smoke script pattern used
-during development.
+Plus out-of-suite gates: `pynet selftest` (installed-package handshake
+check), `tools/smoke_wifi_ap.py` (AP/STA handshake diagnostics), and
+`tools/smoke_tutorial.py` (executes every docs/tutorial.md snippet).
 
 ---
 

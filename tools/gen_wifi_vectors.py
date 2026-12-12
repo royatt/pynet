@@ -26,8 +26,8 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_RFC3610 = Path("/tmp/opencode/rfc3610.txt")
-DEFAULT_RFC3394 = Path("/tmp/opencode/rfc3394.txt")
+DEFAULT_RFC3610 = Path("rfc3610.txt")
+DEFAULT_RFC3394 = Path("rfc3394.txt")
 OUTPUT = REPO_ROOT / "tests" / "wifi_vectors.py"
 
 HEX2 = re.compile(r"[0-9A-Fa-f]{2}")

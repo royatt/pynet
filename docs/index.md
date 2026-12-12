@@ -63,6 +63,7 @@ sta.stop(); ap.stop()
 uv sync --extra dev        # or: uv venv && uv pip install -e ".[dev]"
 uv run pytest              # full suite; any warning is a failure
 uv run pytest -m 'not bench'   # skip timing-sensitive throughput checks
+uv run pytest tests/test_netns_wifi_iperf.py -v   # iperf3 e2e demo
 uv run ruff check . && uv run mypy   # lint + typing gates
 uv run pynet selftest      # installed-package smoke test
 ```

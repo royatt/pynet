@@ -273,6 +273,7 @@ sta = MockSTA(sock=air_sta, passphrase=None)
 uv run pytest                    # full suite (any warning fails the run)
 uv run pytest -m 'not bench'     # skip timing-sensitive throughput tests
 uv run pytest tests/test_wifi_ap.py -k handshake   # targeted
+uv run pytest tests/test_netns_wifi_iperf.py -v    # iperf3 e2e demo
 
 uv run ruff check .              # lint (py38 floor, E/F/W/I/B)
 uv run mypy                      # typing gate (fully annotated)
@@ -280,8 +281,15 @@ uv run mypy                      # typing gate (fully annotated)
 uv run pynet version             # installed version
 uv run pynet selftest            # rootless WPA2 handshake sanity check
 uv run pynet bench --frames 400  # informational STA->wired throughput
+
+uv run python tools/smoke_wifi_ap.py    # AP/STA handshake diagnostics
+uv run python tools/smoke_tutorial.py   # execute every tutorial snippet
 ```
 
 The `bench` marker separates timing-sensitive sustained-throughput
 checks from the deterministic suite; `tests/test_properties.py` adds
-hypothesis property tests over the crypto and framing primitives.
+hypothesis property tests over the crypto and framing primitives.  The
+end-to-end centerpiece is `tests/test_netns_wifi_iperf.py`: a real
+iperf3 session between two rootless network namespaces across the mock
+WPA2 air link (skipped automatically where user namespaces, `/dev/net/tun`,
+iproute2, or an iperf3 binary are unavailable).

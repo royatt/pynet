@@ -13,7 +13,7 @@
   - EtherIP (RFC 3378 Ethernet-in-IPv4 tunneling)
 - **Minimal UNIX Socket Client**: Communicates with `/tmp/firewall`, checking the 1-byte verdict prefix (`0x01` = valid, `0x00` = invalid) and the echoed frame.
 - **Built-in Mock Firewall**: Includes a mock TCP conntracker for testing before running against your friend's real C ELF.
-- **Mock Wi-Fi Toolkit**: A Python AP/STA speaking raw 802.11 frames (WPA2-PSK-CCMP or open) over UNIX sockets, so a QEMU guest running OpenWrt with a mocked Wi-Fi driver bridges through the real kernel stack — ≥10 Mbps, zero sudo (see below).
+- **Mock Wi-Fi Toolkit**: A Python AP/STA speaking raw 802.11 frames (WPA2-PSK-CCMP or open) over UNIX sockets, so a QEMU guest running OpenWrt with a mocked Wi-Fi driver bridges through the real kernel stack — ≥10 Mbps, zero sudo (see below). The flagship e2e test runs real `iperf3` between two rootless netns across the mock air link.
 
 ---
 
@@ -152,6 +152,22 @@ print(up_wired.read())  # decrypted Ethernet frame on the wired side
 
 sta.stop()
 ap.stop()
+```
+
+---
+
+## Try it
+
+Requirements: Linux with unprivileged user namespaces, Python ≥ 3.8,
+[uv](https://docs.astral.sh/uv/).  The namespace end-to-end demo also
+needs `/dev/net/tun` and `ip` (iproute2); iperf3 is optional — a
+static build is vendored at `tests/data/iperf3`.
+
+```bash
+uv sync --extra dev
+uv run pytest                                    # full suite, zero sudo
+uv run pynet selftest                            # rootless WPA2 handshake sanity
+uv run pytest tests/test_netns_wifi_iperf.py -v  # iperf3 across netns over mock Wi-Fi
 ```
 
 ---
