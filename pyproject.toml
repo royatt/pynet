@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Rootless full-session TCP/UDP traffic generator with custom L2/L3 encapsulation for DPDK / Firewall UNIX socket testing"
 readme = "README.md"
 requires-python = ">=3.8"
-dependencies = []
+dependencies = [
+    "cryptography>=47.0.0",
+]
 
 [project.optional-dependencies]
 dev = [
