@@ -22,15 +22,16 @@ subprocess pass_fds) carrying, respectively, the control protocol
 Stdlib-only on purpose: this script must run without the pynet package
 being importable.
 """
+import array
+import ctypes
+import fcntl
 import os
-import sys
+import select
 import socket
 import struct
-import fcntl
-import ctypes
-import array
 import subprocess
-import select
+import sys
+from typing import List
 
 TUNSETIFF = 0x400454ca
 IFF_TAP = 0x0002
@@ -40,9 +41,11 @@ CLONE_NEWUSER = 0x10000000
 CLONE_NEWNET = 0x40000000
 
 
-def _send_fd(sock: socket.socket, fd: int):
+def _send_fd(sock: socket.socket, fd: int) -> None:
     """Send an open file descriptor over a UNIX domain socket."""
-    sock.sendmsg([b'F'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])
+    sock.sendmsg([b'F'],
+                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                   array.array('i', [fd]))])
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -62,7 +65,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
-         ctl: socket.socket, data: socket.socket):
+         ctl: socket.socket, data: socket.socket) -> None:
     """Namespace/TAP setup followed by the client/server endpoint protocol."""
     uid, gid = os.getuid(), os.getgid()
 
@@ -82,11 +85,15 @@ def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True, capture_output=True)
 
     # Create and configure TAP interface
-    subprocess.run(['ip', 'tuntap', 'add', 'mode', 'tap', name], check=True, capture_output=True)
-    subprocess.run(['ip', 'link', 'set', name, 'address', mac], check=True, capture_output=True)
+    subprocess.run(['ip', 'tuntap', 'add', 'mode', 'tap', name],
+                   check=True, capture_output=True)
+    subprocess.run(['ip', 'link', 'set', name, 'address', mac],
+                   check=True, capture_output=True)
     subprocess.run(['ip', 'link', 'set', name, 'up'], check=True, capture_output=True)
-    subprocess.run(['ip', 'addr', 'add', f'{ip}/24', 'dev', name], check=True, capture_output=True)
-    subprocess.run(['ip', 'neigh', 'add', peer_ip, 'lladdr', peer_mac, 'dev', name, 'nud', 'permanent'],
+    subprocess.run(['ip', 'addr', 'add', f'{ip}/24', 'dev', name],
+                   check=True, capture_output=True)
+    subprocess.run(['ip', 'neigh', 'add', peer_ip, 'lladdr', peer_mac,
+                    'dev', name, 'nud', 'permanent'],
                    check=True, capture_output=True)
 
     # Open TAP device descriptor
@@ -150,7 +157,7 @@ def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
         cli.close()
 
 
-def main(argv):
+def main(argv: List[str]) -> None:
     name, ip, mac, peer_ip, peer_mac = argv[1:6]
     ctl = socket.socket(fileno=int(argv[6]))
     data = socket.socket(fileno=int(argv[7]))

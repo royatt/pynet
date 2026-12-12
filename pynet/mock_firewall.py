@@ -3,7 +3,8 @@ import os
 import socket
 import struct
 import threading
-from typing import Dict, Optional, Tuple
+from types import TracebackType
+from typing import Dict, Optional, Set, Tuple, Type
 
 from .errors import ConfigError, FrameError
 
@@ -12,6 +13,8 @@ _ETHERTYPE_IPV6 = 0x86DD
 _ETHERTYPE_VLAN = 0x8100
 _ETHERTYPE_QINQ = 0x88A8
 _ETHERTYPE_PPPOE_SESSION = 0x8864
+
+_TcpTuple = Tuple[str, int, str, int, bool, bool]
 
 
 class MockFirewall:
@@ -28,20 +31,21 @@ class MockFirewall:
     identically. The server socket is bound and listening synchronously in
     start(), so the path is live before start() returns -- no startup races.
     """
-    def __init__(self, socket_path: str = "/tmp/firewall", sock_type: int = socket.SOCK_STREAM):
+    def __init__(self, socket_path: str = "/tmp/firewall",
+                 sock_type: int = socket.SOCK_STREAM):
         self.socket_path = socket_path
         self.sock_type = sock_type
         self.conntrack_table: Dict[Tuple, str] = {}
         self.running = False
-        self.server_sock = None
-        self.thread = None
+        self.server_sock: Optional[socket.socket] = None
+        self.thread: Optional[threading.Thread] = None
         self.received_count = 0
         self.valid_count = 0
         self.invalid_count = 0
         # First error seen by any handler thread, for diagnostics.
         self.error: Optional[BaseException] = None
         self._lock = threading.Lock()
-        self._clients = set()
+        self._clients: Set[socket.socket] = set()
 
     def stats(self) -> Dict[str, int]:
         """Snapshot of the verdict counters as a plain dict copy."""
@@ -94,8 +98,10 @@ class MockFirewall:
 
         raise FrameError(f"MockFirewall: cannot frame ethertype 0x{ethertype:04x}")
 
-    def _extract_tcp(self, packet: bytes):
-        """Extracts (src_ip, src_port, dst_ip, dst_port, syn, ack) unwrapping VLAN/PPPoE/EtherIP."""
+    def _extract_tcp(self,
+                     packet: bytes) -> Optional["_TcpTuple"]:
+        """Extracts (src_ip, src_port, dst_ip, dst_port, syn, ack), unwrapping
+        VLAN/PPPoE/EtherIP."""
         data = packet
         if len(data) < 14:
             return None
@@ -114,7 +120,8 @@ class MockFirewall:
         offset = 14
 
         # Strip VLAN tags
-        while ethertype in (_ETHERTYPE_VLAN, _ETHERTYPE_QINQ) and len(data) >= offset + 4:
+        while (ethertype in (_ETHERTYPE_VLAN, _ETHERTYPE_QINQ)
+               and len(data) >= offset + 4):
             ethertype = struct.unpack('!H', data[offset + 2:offset + 4])[0]
             offset += 4
 
@@ -177,12 +184,12 @@ class MockFirewall:
             self.valid_count += 1
             return True
 
-    def _record_error(self, exc: BaseException):
+    def _record_error(self, exc: BaseException) -> None:
         with self._lock:
             if self.error is None:
                 self.error = exc
 
-    def _handle_stream_client(self, client_sock):
+    def _handle_stream_client(self, client_sock: socket.socket) -> None:
         buf = b""
         try:
             while self.running:
@@ -211,12 +218,14 @@ class MockFirewall:
             except OSError:
                 pass
 
-    def _run_server(self):
+    def _run_server(self) -> None:
+        server_sock = self.server_sock
+        assert server_sock is not None  # start() binds before the thread runs
         try:
             if self.sock_type == socket.SOCK_STREAM:
                 while self.running:
                     try:
-                        conn, _ = self.server_sock.accept()
+                        conn, _ = server_sock.accept()
                     except socket.timeout:
                         continue
                     except OSError:
@@ -229,14 +238,15 @@ class MockFirewall:
             elif self.sock_type == socket.SOCK_DGRAM:
                 while self.running:
                     try:
-                        data, addr = self.server_sock.recvfrom(65536)
+                        data, addr = server_sock.recvfrom(65536)
                     except socket.timeout:
                         continue
                     except OSError:
                         break
                     is_valid = self.validate_packet(data)
                     try:
-                        self.server_sock.sendto((b'\x01' if is_valid else b'\x00') + data, addr)
+                        server_sock.sendto(
+                            (b'\x01' if is_valid else b'\x00') + data, addr)
                     except OSError:
                         break
             else:
@@ -245,7 +255,7 @@ class MockFirewall:
             if self.running:
                 self._record_error(e)  # shutdown-time OSErrors are expected, not errors
 
-    def start(self):
+    def start(self) -> None:
         # Bind/listen happens synchronously so the socket path is live and
         # connectable before start() returns -- callers never need to guess
         # with sleeps whether the server is up.
@@ -270,7 +280,7 @@ class MockFirewall:
         self.thread = threading.Thread(target=self._run_server, daemon=True)
         self.thread.start()
 
-    def stop(self):
+    def stop(self) -> None:
         self.running = False
         with self._lock:
             clients = list(self._clients)
@@ -295,9 +305,11 @@ class MockFirewall:
             self.thread.join(timeout=2.0)
             self.thread = None
 
-    def __enter__(self):
+    def __enter__(self) -> "MockFirewall":
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: Optional[Type[BaseException]],
+                 exc_val: Optional[BaseException],
+                 exc_tb: Optional[TracebackType]) -> None:
         self.stop()

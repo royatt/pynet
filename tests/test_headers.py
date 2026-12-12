@@ -1,17 +1,19 @@
 import pytest
+
 from pynet.headers import (
+    EtherIPHeader,
     EthernetFrame,
+    HeaderPipeline,
+    PPPoEHeader,
     VlanTag,
     apply_vlan_tags,
-    strip_vlan_tags,
-    PPPoEHeader,
-    encapsulate_pppoe,
-    decapsulate_pppoe,
-    EtherIPHeader,
-    encapsulate_etherip,
     decapsulate_etherip,
-    HeaderPipeline,
+    decapsulate_pppoe,
+    encapsulate_etherip,
+    encapsulate_pppoe,
+    strip_vlan_tags,
 )
+
 
 @pytest.fixture
 def base_frame():

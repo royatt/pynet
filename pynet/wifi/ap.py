@@ -29,16 +29,17 @@ import selectors
 import socket
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from types import TracebackType
+from typing import Any, Dict, List, Optional, Tuple, Type
 
+from ..errors import ConfigError, FrameError
 from .crypto import ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
     AKM_PSK,
     CIPHER_CCMP,
     CIPHER_TKIP,
-    Dot11Header,
-    EID_RSN,
     EAPOL_TYPE_KEY,
+    EID_RSN,
     FCTL_PROTECTED,
     FTYPE_MGMT,
     STYPE_ASSOC_REQ,
@@ -49,6 +50,7 @@ from .frames import (
     STYPE_DISASSOC,
     STYPE_PROBE_REQ,
     STYPE_PROBE_RESP,
+    Dot11Header,
     build_association_response,
     build_authentication,
     build_beacon,
@@ -59,15 +61,14 @@ from .frames import (
     eapol_data_frame,
     find_ie,
     is_mgmt,
-    parse_ies,
-    parse_authentication,
     parse_association_request,
+    parse_authentication,
     parse_deauth,
     parse_eapol_header,
+    parse_ies,
     parse_key_body,
     unwrap_eapol_80211,
 )
-from ..errors import ConfigError, FrameError
 from .handshake import build_m1, build_m3, replay_counter_bytes, verify_mic
 from .keys import build_rsn_ie, derive_gtk, derive_pmk, derive_ptk, parse_rsn_ie
 from .role import BROADCAST_ADDR, AirSocket, ConnectionClosed, StaSession, random_mac
@@ -183,7 +184,7 @@ class MockAP:
     # lifecycle
     # ------------------------------------------------------------------
 
-    def start(self):
+    def start(self) -> None:
         """Bind/listen (path mode) and start the loop thread."""
         try:
             if self._sock_arg is not None:
@@ -191,6 +192,7 @@ class MockAP:
                 with self._lock:
                     self._links[self._fixed_link] = StaSession()
             else:
+                assert self.socket_path is not None  # ctor: exactly one source
                 if os.path.exists(self.socket_path):
                     try:
                         os.unlink(self.socket_path)
@@ -208,7 +210,7 @@ class MockAP:
             self._shutdown_sockets()
             raise
 
-    def stop(self):
+    def stop(self) -> None:
         """Stop the loop and release sockets/path.  Idempotent."""
         self.running = False
         if self._thread is not None:
@@ -221,7 +223,7 @@ class MockAP:
             except OSError:
                 pass
 
-    def _shutdown_sockets(self):
+    def _shutdown_sockets(self) -> None:
         with self._lock:
             links = list(self._links)
             self._links.clear()
@@ -240,11 +242,13 @@ class MockAP:
                 pass
             self._listen_sock = None
 
-    def __enter__(self):
+    def __enter__(self) -> "MockAP":
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: Optional[Type[BaseException]],
+                 exc_val: Optional[BaseException],
+                 exc_tb: Optional[TracebackType]) -> None:
         self.stop()
 
     # ------------------------------------------------------------------
@@ -264,7 +268,7 @@ class MockAP:
         with self._lock:
             return {name: getattr(self, name) for name in _STAT_FIELDS}
 
-    def _record_error(self, exc: BaseException):
+    def _record_error(self, exc: BaseException) -> None:
         with self._lock:
             if self.error is None:
                 self.error = exc
@@ -273,7 +277,7 @@ class MockAP:
     # event loop
     # ------------------------------------------------------------------
 
-    def _run(self):
+    def _run(self) -> None:
         sel = selectors.DefaultSelector()
         try:
             if self._listen_sock is not None:
@@ -310,9 +314,11 @@ class MockAP:
         finally:
             sel.close()
 
-    def _accept(self, sel):
+    def _accept(self, sel: selectors.DefaultSelector) -> None:
+        listen = self._listen_sock
+        assert listen is not None  # path mode only; _sock_arg mode never calls this
         try:
-            conn, _ = self._listen_sock.accept()
+            conn, _ = listen.accept()
         except OSError:
             return  # would block or closing listener
         conn.setblocking(False)
@@ -322,7 +328,7 @@ class MockAP:
         sel.register(link.sock, selectors.EVENT_READ, link)
         _LOG.debug("air link accepted")
 
-    def _beacon_tick(self):
+    def _beacon_tick(self) -> None:
         now = time.monotonic()
         if now < self._next_beacon:
             return
@@ -353,7 +359,7 @@ class MockAP:
         return Dot11Header(fc, 0, dest, self.bssid, self.bssid,
                            (seq << 4) & 0xFFF0).pack() + body
 
-    def _security_ies(self):
+    def _security_ies(self) -> Tuple[Tuple[int, bytes], ...]:
         """RSN IE for secured networks; nothing for an open one."""
         if self._open_mode:
             return ()
@@ -392,7 +398,7 @@ class MockAP:
         return True
 
     def _handle_frame(self, link: AirSocket, session: StaSession,
-                      frame: bytes):
+                      frame: bytes) -> None:
         if len(frame) < 24:
             raise FrameError("frame too short")
         fc = int.from_bytes(frame[0:2], "little")
@@ -424,7 +430,7 @@ class MockAP:
                 self._handle_eapol(link, session, eapol)
 
     def _handle_data(self, session: StaSession, frame: bytes, fc: int,
-                     hdr: Dot11Header, body: bytes):
+                     hdr: Dot11Header, body: bytes) -> None:
         """STA -> AP user traffic: replay-check, decrypt, forward uplink."""
         if self._open_mode:
             if fc & FCTL_PROTECTED:
@@ -450,7 +456,7 @@ class MockAP:
         self.data_frames += 1
         self._forward_to_uplink(plain[hdr.body_offset:])
 
-    def _forward_to_uplink(self, eth: bytes):
+    def _forward_to_uplink(self, eth: bytes) -> None:
         if self._uplink is None:
             self.data_dropped += 1  # nowhere to forward
             return
@@ -467,7 +473,8 @@ class MockAP:
     # uplink (wired side) -> air
     # ------------------------------------------------------------------
 
-    def _handle_uplink(self, sel: selectors.DefaultSelector, key):
+    def _handle_uplink(self, sel: selectors.DefaultSelector,
+                       key: selectors.SelectorKey) -> None:
         """Drain the wired endpoint; fatal errors kill just the uplink."""
         assert self._uplink is not None
         try:
@@ -482,7 +489,7 @@ class MockAP:
             except (KeyError, ValueError):
                 pass
 
-    def _uplink_frame(self, eth: bytes):
+    def _uplink_frame(self, eth: bytes) -> None:
         """Forward one Ethernet frame from the wired side to the air.
 
         Broadcast/multicast destinations fan out to every secured station
@@ -498,14 +505,15 @@ class MockAP:
         with self._lock:
             sessions = [(link, s) for link, s in self._links.items()
                         if s.associated and s.secured]
-        targets = []  # (link, key, pn); key/pn are None on an open BSS
+        # (link, key, pn); key/pn are None on an open BSS
+        targets: List[Tuple[AirSocket, Optional[bytes], Optional[bytes]]] = []
         if dst[0] & 0x01:  # multicast or broadcast: GTK to everyone
             if self._open_mode:
                 targets = [(link, None, None) for link, _s in sessions]
             else:
                 self._mcast_pn += 1
-                pn = self._mcast_pn.to_bytes(6, "big")
-                targets = [(link, s.gtk, pn) for link, s in sessions]
+                mcast_pn = self._mcast_pn.to_bytes(6, "big")
+                targets = [(link, s.gtk, mcast_pn) for link, s in sessions]
         else:
             for link, s in sessions:
                 if s.sta_addr == dst:
@@ -525,17 +533,17 @@ class MockAP:
                 self.uplink_dropped += 1
 
     def _send_data(self, link: AirSocket, dst: bytes, src: bytes,
-                   eth: bytes, key: Optional[bytes], pn: Optional[bytes]):
+                   eth: bytes, key: Optional[bytes], pn: Optional[bytes]) -> None:
         plain = build_data_frame(dst, self.bssid, src, eth,
                                  seq=self._next_seq(), from_ds=True,
                                  qos_ctl=0)
-        if key is not None:
+        if key is not None and pn is not None:
             plain = ccmp_encrypt(key, plain, pn, self.bssid)
         link.send(plain)
         self.uplink_to_air += 1
 
     def _send_mgmt(self, link: AirSocket, session: StaSession,
-                   subtype: int, body: bytes):
+                   subtype: int, body: bytes) -> None:
         fc = FTYPE_MGMT | subtype
         a1 = session.sta_addr or BROADCAST_ADDR
         seq = self._next_seq()
@@ -543,7 +551,7 @@ class MockAP:
                             (seq << 4) & 0xFFF0).pack() + body
         link.send(frame)
 
-    def _handle_auth(self, link: AirSocket, session: StaSession, body: bytes):
+    def _handle_auth(self, link: AirSocket, session: StaSession, body: bytes) -> None:
         self.auth_frames += 1
         parsed = parse_authentication(body)
         alg = parsed["auth_alg"]
@@ -558,7 +566,7 @@ class MockAP:
                                              _STATUS_SUCCESS))
 
     def _handle_probe(self, link: AirSocket, session: StaSession,
-                      body: bytes):
+                      body: bytes) -> None:
         ssid = find_ie(parse_ies(body), 0)
         if ssid is not None and ssid != self.ssid:
             return  # not for us
@@ -570,7 +578,7 @@ class MockAP:
                                      extra_ies=self._security_ies()))
 
     def _handle_assoc(self, link: AirSocket, session: StaSession,
-                      body: bytes):
+                      body: bytes) -> None:
         self.assoc_frames += 1
         if not session.authenticated:
             # Unsolicited association: hostap tears the station down.
@@ -583,7 +591,7 @@ class MockAP:
             reject = parsed["ssid"] != self.ssid
         else:
             reject = (parsed["ssid"] != self.ssid or rsn_payload is None)
-            if not reject:
+            if not reject and rsn_payload is not None:
                 try:
                     rsn = parse_rsn_ie(rsn_payload)
                     reject = (AKM_PSK not in rsn["akms"]
@@ -609,6 +617,7 @@ class MockAP:
                                                        aid=session.aid,
                                                        rates=self._rates))
             return
+        assert self.passphrase is not None  # open mode returned above
         session.pmk = derive_pmk(self.passphrase, self.ssid)
         session.anonce = os.urandom(32)
         session.gmk = self._gmk if self._gmk is not None else os.urandom(16)
@@ -633,7 +642,7 @@ class MockAP:
         session.replay = 1
 
     def _handle_deauth(self, link: AirSocket, session: StaSession,
-                       body: bytes, deauth: bool):
+                       body: bytes, deauth: bool) -> None:
         reason = parse_deauth(body)["reason_code"]
         self._send_mgmt(link, session,
                         STYPE_DEAUTH if deauth else STYPE_DISASSOC,
@@ -642,7 +651,7 @@ class MockAP:
         raise _DropLink
 
     def _handle_eapol(self, link: AirSocket, session: StaSession,
-                      eapol: bytes):
+                      eapol: bytes) -> None:
         self.eapol_frames += 1
         version, pkt_type, _ = parse_eapol_header(eapol)
         if version != 2 or pkt_type != EAPOL_TYPE_KEY:
@@ -657,7 +666,7 @@ class MockAP:
             self.unexpected_eapol += 1
 
     def _handshake_m2(self, link: AirSocket, session: StaSession,
-                      eapol: bytes, kb: dict):
+                      eapol: bytes, kb: Dict[str, Any]) -> None:
         rc = int.from_bytes(kb["replay_counter"], "big")
         if rc != 0 or not session.anonce:
             self.replay_failures += 1
@@ -679,7 +688,7 @@ class MockAP:
         session.replay = 2
 
     def _handshake_m4(self, link: AirSocket, session: StaSession,
-                      eapol: bytes, kb: dict):
+                      eapol: bytes, kb: Dict[str, Any]) -> None:
         rc = int.from_bytes(kb["replay_counter"], "big")
         if rc != 1:
             self.replay_failures += 1
@@ -696,11 +705,11 @@ class MockAP:
                   session.sta_addr.hex(":"))
 
     def _send_eapol(self, link: AirSocket, session: StaSession,
-                    eapol: bytes):
+                    eapol: bytes) -> None:
         link.send(eapol_data_frame(self.bssid, session.sta_addr, eapol,
                                    to_sta=True, seq=self._next_seq()))
 
-    def _teardown(self, link: AirSocket, session: StaSession, reason: int):
+    def _teardown(self, link: AirSocket, session: StaSession, reason: int) -> None:
         _LOG.warning("tearing down %s: handshake failure (reason %d)",
                      session.sta_addr.hex(":"), reason)
         try:

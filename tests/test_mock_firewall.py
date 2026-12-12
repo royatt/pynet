@@ -1,10 +1,13 @@
 import os
 import socket
 import uuid
+
 import pytest
-from pynet.mock_firewall import MockFirewall
+
 from pynet.firewall_client import FirewallClient
 from pynet.headers import EthernetFrame, VlanTag, apply_vlan_tags
+from pynet.mock_firewall import MockFirewall
+
 
 @pytest.fixture
 def socket_path():
@@ -16,8 +19,9 @@ def socket_path():
         except OSError:
             pass
 
-def _ip_frame(src_ip: bytes, dst_ip: bytes, sport: int, dport: int, flags: int) -> bytes:
-    """Build a minimal Ethernet/IPv4/TCP frame (20-byte TCP header) with the given fields."""
+def _ip_frame(src_ip: bytes, dst_ip: bytes, sport: int, dport: int,
+              flags: int) -> bytes:
+    """Build a minimal Ethernet/IPv4/TCP frame (20-byte TCP header)."""
     ip_hdr = (b"\x45\x00\x00\x28\x00\x01\x00\x00\x40\x06\x00\x00"
               + src_ip + dst_ip)
     tcp = (sport.to_bytes(2, 'big') + dport.to_bytes(2, 'big')
@@ -46,7 +50,8 @@ def test_syn_valid_and_nonsyn_invalid(socket_path):
             assert valid, "SYN packet in new session should be valid (0x01)"
             assert echoed == frame_syn
 
-            # 3. Subsequent packet in tracked session (reverse: 10.0.0.2:80 -> 10.0.0.1:6000)
+            # 3. Subsequent packet in tracked session (reverse:
+            #    10.0.0.2:80 -> 10.0.0.1:6000)
             frame_syn_ack = _ip_frame(_IP_B, _IP_A, 0x0050, 0x1770, 0x12)
             valid, echoed = cli.send_packet(frame_syn_ack)
             assert valid, "Established session packet should be valid (0x01)"
@@ -105,7 +110,8 @@ def test_stream_framing_coalesced_and_split_writes(socket_path):
 
 def test_dgram_mode_verdicts_and_echo(socket_path):
     with MockFirewall(socket_path=socket_path, sock_type=socket.SOCK_DGRAM) as fw:
-        with FirewallClient(socket_path=socket_path, sock_type=socket.SOCK_DGRAM) as cli:
+        with FirewallClient(socket_path=socket_path,
+                            sock_type=socket.SOCK_DGRAM) as cli:
             frame_syn = _ip_frame(_IP_A, _IP_B, 0x5000, 0x0050, 0x02)
             valid, echoed = cli.send_packet(frame_syn)
             assert valid, "SYN packet in new session should be valid (0x01)"

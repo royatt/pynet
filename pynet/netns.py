@@ -1,16 +1,17 @@
 """Rootless network namespace and TAP interface management."""
+import array
 import os
-import sys
 import select
 import socket
 import struct
-import array
 import subprocess
+import sys
 from typing import Tuple
 
 from .errors import StateError
 
-_CHILD_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '_endpoint_child.py')
+_CHILD_SCRIPT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '_endpoint_child.py')
 
 # Generous bound for namespace setup + ip-tool configuration. A healthy child
 # finishes in well under a second, so this only fires on a genuinely stuck
@@ -22,16 +23,19 @@ def _recv_fd(sock: socket.socket, timeout: float) -> int:
     """Receive an open file descriptor over a UNIX domain socket, bounded by timeout."""
     sock.settimeout(timeout)
     try:
-        _msg, ancdata, _flags, _addr = sock.recvmsg(1, socket.CMSG_LEN(struct.calcsize('i')))
+        _msg, ancdata, _flags, _addr = sock.recvmsg(
+            1, socket.CMSG_LEN(struct.calcsize('i')))
     except socket.timeout:
-        raise TimeoutError(f"child did not hand over the TAP fd within {timeout}s")
+        raise TimeoutError(
+            f"child did not hand over the TAP fd within {timeout}s") from None
     finally:
         sock.settimeout(None)
 
     for cmsg_level, cmsg_type, cmsg_data in ancdata:
         if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
             fds = array.array('i')
-            fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % struct.calcsize('i'))])
+            fd_len = struct.calcsize('i')
+            fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % fd_len)])
             if fds:
                 return fds[0]
     raise StateError("child closed the control socket during setup")
@@ -71,12 +75,15 @@ def terminate_child(proc: subprocess.Popen) -> None:
             pass
 
 
+_Endpoint = Tuple[subprocess.Popen, socket.socket, socket.socket, int]
+
+
 def spawn_rootless_endpoint(name: str,
                             ip: str,
                             mac: str,
                             peer_ip: str,
                             peer_mac: str,
-                            timeout: float = _SETUP_TIMEOUT) -> Tuple[subprocess.Popen, socket.socket, socket.socket, int]:
+                            timeout: float = _SETUP_TIMEOUT) -> _Endpoint:
     """
     Spawns an unprivileged child process in its own user and network namespace.
     Configures a TAP interface with the given IP/MAC, static ARP entry for peer,
@@ -123,7 +130,8 @@ def spawn_rootless_endpoint(name: str,
         p_ctl.close()
         p_data.close()
         if detail:
-            raise StateError(f"endpoint setup failed (child stderr): {detail}") from None
+            raise StateError(
+                f"endpoint setup failed (child stderr): {detail}") from None
         raise
 
     return proc, p_ctl, p_data, tap_fd

@@ -33,12 +33,13 @@ class Uplink:
                  sock: Optional[socket.socket] = None):
         if (fd is None) == (sock is None):
             raise ConfigError("provide exactly one of fd or sock")
+        self.fd: Optional[int] = None
+        self.sock: Optional[socket.socket] = None
         if fd is not None:
             self.fd = fd
-            self.sock = None
             os.set_blocking(fd, False)
         else:
-            self.fd = None
+            assert sock is not None
             self.sock = sock
             sock.setblocking(False)
 
@@ -50,7 +51,10 @@ class Uplink:
 
     @property
     def fileno(self) -> int:
-        return self.fd if self.fd is not None else self.sock.fileno()
+        if self.fd is not None:
+            return self.fd
+        assert self.sock is not None  # ctor: exactly one of fd/sock
+        return self.sock.fileno()
 
     def read(self) -> bytes:
         """Return one Ethernet frame.
@@ -63,6 +67,7 @@ class Uplink:
             if not data:
                 raise ConnectionClosed("uplink TAP fd hit EOF")
             return data
+        assert self.sock is not None  # fd is None here, so sock is set
         try:
             data = self.sock.recv(_MAX_FRAME)
         except OSError:
@@ -76,6 +81,7 @@ class Uplink:
         if self.fd is not None:
             os.write(self.fd, frame)
         else:
+            assert self.sock is not None  # ctor: exactly one of fd/sock
             self.sock.send(frame)
 
     def close(self) -> None:

@@ -7,7 +7,6 @@ run WPA2-PSK-CCMP or open BSSes, bridge decrypted Ethernet to a wired
 >= 10 Mbps in-process.  The wire protocol for guest drivers is specified
 in ``docs/wifi-mock-protocol.md``.
 """
-from . import ap, client, crypto, frames, handshake, keys, role, uplink
 from ..errors import (
     ConfigError,
     CryptoError,
@@ -17,6 +16,7 @@ from ..errors import (
     StateError,
     TransportError,
 )
+from . import ap, client, crypto, frames, handshake, keys, role, uplink
 from .role import ConnectionClosed
 
 __all__ = [

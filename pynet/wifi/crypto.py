@@ -11,10 +11,12 @@ matching the kernel's ``crypto_ccm`` layout used by mac80211.
 """
 import hmac
 import struct
+from typing import Optional, Tuple
 
 from cryptography.hazmat.primitives import keywrap
-from ..errors import CryptoError, FrameError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from ..errors import CryptoError, FrameError
 
 __all__ = [
     "ccm_encrypt",
@@ -84,7 +86,7 @@ def _ccm_ctr(key: bytes, nonce: bytes, data: bytes, aad: bytes) -> bytes:
 
 
 def _ccm_mac(key: bytes, nonce: bytes, data: bytes, aad: bytes,
-             tag_len: int):
+             tag_len: int) -> Tuple[bytes, bytes]:
     """CBC-MAC pass over ``data``; returns ``(tag, u)``.
 
     ``u`` is the truncated CBC-MAC XORed with S0 (the "U" of RFC 3610
@@ -300,7 +302,7 @@ def ccmp_nonce(b0: bytes) -> bytes:
     return b0[1:14]
 
 
-def ccmp_aad(frame_bytes: bytes, qos_tid: int = None) -> bytes:
+def ccmp_aad(frame_bytes: bytes, qos_tid: Optional[int] = None) -> bytes:
     """Build the CCMP additional authentication data (raw A, no prefix).
 
     Mirrors the kernel's ``ccmp_gcmp_aad()``: the raw A is ``len_a`` octets
@@ -379,8 +381,8 @@ def ccmp_encrypt(key: bytes, tx_pkt: bytes, pn: bytes, ta: bytes,
         raise FrameError("frame too short for an 802.11 header")
     fc, duration, a1, a2, a3, seq = struct.unpack_from("<HH6s6s6sH", tx_pkt, 0)
     a4_present = (fc & 0x0300) == 0x0300
-    qos_tid = None
-    qos_off = None
+    qos_tid: Optional[int] = None
+    qos_off: Optional[int] = None
     if _fc_is_qos_data(fc):
         qos_off = 24 + (6 if a4_present else 0)
         (qos_ctl,) = struct.unpack_from("<H", tx_pkt, qos_off)
@@ -401,7 +403,7 @@ def ccmp_encrypt(key: bytes, tx_pkt: bytes, pn: bytes, ta: bytes,
     out = struct.pack("<HH6s6s6sH", protected_fc, duration, a1, a2, a3, seq)
     if a4_present:
         out += tx_pkt[24:30]
-    if qos_tid is not None:
+    if qos_off is not None:
         out += tx_pkt[qos_off:qos_off + 2]
     return out + ccmp_hdr + ct + u
 
@@ -422,7 +424,8 @@ def ccmp_decrypt(key: bytes, rx_pkt: bytes, pn: bytes, ta: bytes,
     fc, duration, a1, a2, a3, seq = struct.unpack_from("<HH6s6s6sH", rx_pkt, 0)
     a4_present = (fc & 0x0300) == 0x0300
     is_qos = _fc_is_qos_data(fc)
-    qos_off = 24 + (6 if a4_present else 0) if is_qos else None
+    qos_off: Optional[int] = (24 + (6 if a4_present else 0)
+                              if is_qos else None)
     ccmp_off = (24 + (6 if a4_present else 0) + (2 if is_qos else 0))
     if len(rx_pkt) < ccmp_off + 8 + tag_len:
         raise FrameError("frame too short for CCMP")
@@ -430,8 +433,8 @@ def ccmp_decrypt(key: bytes, rx_pkt: bytes, pn: bytes, ta: bytes,
     body = rx_pkt[ccmp_off + 8:]
     if ccmp_header_to_pn(ccmp_hdr) != pn:
         raise CryptoError("CCMP header PN does not match the expected PN")
-    qos_tid = None
-    if is_qos:
+    qos_tid: Optional[int] = None
+    if qos_off is not None:
         (qos_ctl,) = struct.unpack_from("<H", rx_pkt, qos_off)
         qos_tid = qos_ctl & 0x0F
     aad = ccmp_aad(rx_pkt, qos_tid)

@@ -1,6 +1,5 @@
 """Ethernet II frame parsing and building utilities."""
 import struct
-from typing import Tuple
 
 from ..errors import FrameError
 
@@ -35,7 +34,8 @@ class EthernetFrame:
         self.payload = payload
 
     def pack(self) -> bytes:
-        return self.dst_mac + self.src_mac + struct.pack('!H', self.ethertype) + self.payload
+        return (self.dst_mac + self.src_mac
+                + struct.pack('!H', self.ethertype) + self.payload)
 
     @classmethod
     def unpack(cls, data: bytes) -> 'EthernetFrame':

@@ -16,7 +16,6 @@ import pytest
 from pynet.wifi.ap import MockAP
 from pynet.wifi.client import MockSTA
 from pynet.wifi.frames import (
-    Dot11Header,
     EID_RSN,
     FTYPE_MGMT,
     STYPE_ASSOC_REQ,
@@ -25,16 +24,17 @@ from pynet.wifi.frames import (
     STYPE_DEAUTH,
     STYPE_PROBE_REQ,
     STYPE_PROBE_RESP,
+    Dot11Header,
     build_association_request,
     build_authentication,
     build_probe_request,
     eapol_data_frame,
     find_ie,
     is_mgmt,
+    pack_air_frame,
     parse_authentication,
     parse_beacon,
     parse_deauth,
-    pack_air_frame,
 )
 from pynet.wifi.handshake import build_m2, replay_counter_bytes
 from pynet.wifi.keys import build_rsn_ie, parse_rsn_ie

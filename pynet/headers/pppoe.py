@@ -10,7 +10,8 @@ PPP_PROTO_IPV6 = 0x0057
 
 class PPPoEHeader:
     """Represents a PPPoE Session header with PPP protocol ID."""
-    def __init__(self, session_id: int = 1, code: int = 0x00, ppp_protocol: int = PPP_PROTO_IPV4):
+    def __init__(self, session_id: int = 1, code: int = 0x00,
+                 ppp_protocol: int = PPP_PROTO_IPV4):
         self.version = 1
         self.type = 1
         self.code = code
@@ -21,13 +22,16 @@ class PPPoEHeader:
         # PPPoE length is PPP protocol (2 bytes) + IP payload length
         pppoe_payload_len = payload_len + 2
         ver_type = (self.version << 4) | (self.type & 0x0F)
-        header = struct.pack('!BBHHH', ver_type, self.code, self.session_id, pppoe_payload_len, self.ppp_protocol)
+        header = struct.pack('!BBHHH', ver_type, self.code, self.session_id,
+                             pppoe_payload_len, self.ppp_protocol)
         return header
 
-def encapsulate_pppoe(frame_bytes: bytes, session_id: int = 1, code: int = 0x00) -> bytes:
+def encapsulate_pppoe(frame_bytes: bytes, session_id: int = 1,
+                      code: int = 0x00) -> bytes:
     """
     Wrap an Ethernet IP frame in PPPoE Session (0x8864) and PPP protocol.
-    Expects standard Ethernet II frame: [dst_mac 6B][src_mac 6B][ethertype 2B][IP payload].
+    Expects Ethernet II frame: [dst_mac 6B][src_mac 6B][ethertype 2B][IP
+    payload].
     Replaces ethertype with 0x8864, prepends PPPoE + PPP header before IP payload.
     """
     if len(frame_bytes) < 14:
@@ -65,14 +69,16 @@ def decapsulate_pppoe(frame_bytes: bytes) -> Tuple[PPPoEHeader, bytes]:
     if ethertype != ETHERTYPE_PPPOE_SESSION:
         raise FrameError(f"Expected PPPoE EtherType 0x8864, got 0x{ethertype:04x}")
 
-    ver_type, code, session_id, pppoe_len, ppp_proto = struct.unpack('!BBHHH', frame_bytes[14:22])
+    (ver_type, code, session_id, pppoe_len,
+     ppp_proto) = struct.unpack('!BBHHH', frame_bytes[14:22])
     ip_payload = frame_bytes[22:]
 
     # RFC 2516: the length field covers the PPP protocol field + payload.
     # A mismatch means a truncated, extended, or corrupted frame.
     if pppoe_len != len(ip_payload) + 2:
         raise FrameError(
-            f"PPPoE length field {pppoe_len} disagrees with frame payload ({len(ip_payload) + 2})")
+            f"PPPoE length field {pppoe_len} disagrees with frame payload "
+            f"({len(ip_payload) + 2})")
 
     if ppp_proto == PPP_PROTO_IPV4:
         restored_ethertype = ETHERTYPE_IPV4
@@ -82,5 +88,6 @@ def decapsulate_pppoe(frame_bytes: bytes) -> Tuple[PPPoEHeader, bytes]:
         restored_ethertype = ppp_proto
 
     header = PPPoEHeader(session_id=session_id, code=code, ppp_protocol=ppp_proto)
-    restored_frame = dst_mac + src_mac + struct.pack('!H', restored_ethertype) + ip_payload
+    restored_frame = (dst_mac + src_mac
+                      + struct.pack('!H', restored_ethertype) + ip_payload)
     return header, restored_frame

@@ -15,7 +15,38 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "mypy>=1.8.0",
+    "ruff>=0.4.0",
 ]
+
+[tool.setuptools.package-data]
+pynet = ["py.typed"]
+
+[tool.mypy]
+# No python_version pin: the installed mypy no longer analyzes 3.8, and the
+# 3.8 syntax floor is enforced by ruff (target-version = "py38") instead.
+files = ["pynet"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_no_return = true
+show_error_codes = true
+
+[tool.ruff]
+target-version = "py38"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E741"]  # ambiguous variable names: l is idiomatic in this code
+
+[tool.ruff.lint.per-file-ignores]
+# Generated vector data and the generator that produces it: long literal
+# lines are inherent to the format, not a style problem.
+"tests/wifi_vectors.py" = ["E501"]
+"tools/gen_wifi_vectors.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

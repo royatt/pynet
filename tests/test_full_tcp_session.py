@@ -2,14 +2,16 @@ import os
 import socket
 import time
 import uuid
+
 import pytest
+
 from pynet import (
-    MockFirewall,
+    EtherIPHeader,
     FirewallBridge,
     HeaderPipeline,
-    VlanTag,
+    MockFirewall,
     PPPoEHeader,
-    EtherIPHeader,
+    VlanTag,
 )
 
 # Generous bound for events that are guaranteed to happen (the kernel itself
@@ -42,7 +44,9 @@ def _recv_n(bridge, sock, n, timeout=_SESSION_TIMEOUT):
     deadline = time.monotonic() + timeout
     while len(buf) < n:
         if bridge.error is not None:
-            raise RuntimeError(f"bridge failed during session: {bridge.error!r}") from bridge.error
+            raise RuntimeError(
+                f"bridge failed during session: {bridge.error!r}"
+            ) from bridge.error
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"session timed out after {len(buf)}/{n} bytes")
@@ -50,7 +54,8 @@ def _recv_n(bridge, sock, n, timeout=_SESSION_TIMEOUT):
         try:
             chunk = sock.recv(65536)
         except socket.timeout:
-            raise TimeoutError(f"session timed out after {len(buf)}/{n} bytes") from None
+            raise TimeoutError(
+                f"session timed out after {len(buf)}/{n} bytes") from None
         except OSError as e:
             raise RuntimeError(
                 f"endpoint stream failed after {len(buf)}/{n} bytes "
@@ -94,7 +99,8 @@ def test_vlan_tagged_tcp_session(socket_path):
     """Test streaming a full TCP session encapsulated in 802.1Q VLAN tag."""
     with MockFirewall(socket_path=socket_path):
         pipeline = HeaderPipeline(vlan_tags=[VlanTag(vid=200, pcp=3)])
-        with FirewallBridge(firewall_socket_path=socket_path, pipeline=pipeline) as bridge:
+        with FirewallBridge(firewall_socket_path=socket_path,
+                            pipeline=pipeline) as bridge:
             cli, srv = bridge.start_session(port=9002)
 
             payload = b"VLAN_PAYLOAD_TEST_" * 2000  # ~36 KB
@@ -105,7 +111,8 @@ def test_vlan_tagged_tcp_session(socket_path):
 
             # Reverse response
             srv.sendall(b"VLAN_ACK_RESPONSE")
-            assert _recv_n(bridge, cli, len(b"VLAN_ACK_RESPONSE")) == b"VLAN_ACK_RESPONSE"
+            assert (_recv_n(bridge, cli, len(b"VLAN_ACK_RESPONSE"))
+                    == b"VLAN_ACK_RESPONSE")
 
             assert bridge.stats.total_packets > 25
             assert bridge.stats.dropped_packets == 0
@@ -115,7 +122,8 @@ def test_pppoe_tagged_tcp_session(socket_path):
     """Test streaming a full TCP session encapsulated in PPPoE + PPP."""
     with MockFirewall(socket_path=socket_path):
         pipeline = HeaderPipeline(pppoe=PPPoEHeader(session_id=0x4321))
-        with FirewallBridge(firewall_socket_path=socket_path, pipeline=pipeline) as bridge:
+        with FirewallBridge(firewall_socket_path=socket_path,
+                            pipeline=pipeline) as bridge:
             cli, srv = bridge.start_session(port=9003)
 
             payload = b"PPPOE_DATA_STREAM_" * 1500
@@ -133,8 +141,10 @@ def test_pppoe_tagged_tcp_session(socket_path):
 def test_etherip_tunneled_tcp_session(socket_path):
     """Test streaming a full TCP session encapsulated in EtherIP (RFC 3378)."""
     with MockFirewall(socket_path=socket_path):
-        pipeline = HeaderPipeline(etherip=EtherIPHeader(src_ip="192.168.1.1", dst_ip="192.168.1.2"))
-        with FirewallBridge(firewall_socket_path=socket_path, pipeline=pipeline) as bridge:
+        pipeline = HeaderPipeline(
+            etherip=EtherIPHeader(src_ip="192.168.1.1", dst_ip="192.168.1.2"))
+        with FirewallBridge(firewall_socket_path=socket_path,
+                            pipeline=pipeline) as bridge:
             cli, srv = bridge.start_session(port=9004)
 
             payload = b"ETHERIP_TUNNEL_DATA_" * 1500

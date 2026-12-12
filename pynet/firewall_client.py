@@ -1,9 +1,11 @@
 """Minimal UNIX domain socket client for communicating with the firewall ELF."""
 import os
 import socket
-from typing import Tuple
+from types import TracebackType
+from typing import Optional, Tuple, Type
 
 from .errors import ConfigError, TransportError
+
 
 class FirewallClient:
     """
@@ -16,14 +18,15 @@ class FirewallClient:
     the echoed packet), so partial writes and short reads cannot corrupt
     the exchange.
     """
-    def __init__(self, socket_path: str = "/tmp/firewall", sock_type: int = socket.SOCK_STREAM, timeout: float = 2.0):
+    def __init__(self, socket_path: str = "/tmp/firewall",
+                 sock_type: int = socket.SOCK_STREAM, timeout: float = 2.0):
         self.socket_path = socket_path
         self.sock_type = sock_type
         self.timeout = timeout
-        self.sock = None
-        self._local_dgram_path = None
+        self.sock: Optional[socket.socket] = None
+        self._local_dgram_path: Optional[str] = None
 
-    def connect(self):
+    def connect(self) -> None:
         if self.sock is not None:
             return
 
@@ -59,16 +62,18 @@ class FirewallClient:
         """
         if self.sock is None:
             self.connect()
+        sock = self.sock
+        assert sock is not None  # connect() either sets it or raises
 
         expected = 1 + len(packet_bytes)
         try:
             if self.sock_type == socket.SOCK_STREAM:
-                self.sock.sendall(packet_bytes)
+                sock.sendall(packet_bytes)
                 resp = self._recv_exact(expected)
             else:
                 # DGRAM preserves message boundaries; one recv gets the whole reply.
-                self.sock.send(packet_bytes)
-                resp = self.sock.recv(65536)
+                sock.send(packet_bytes)
+                resp = sock.recv(65536)
         except socket.timeout as e:
             raise TimeoutError(
                 f"firewall {self.socket_path} timed out after {self.timeout}s") from e
@@ -86,15 +91,17 @@ class FirewallClient:
 
     def _recv_exact(self, n: int) -> bytes:
         """Read exactly n bytes from the connected stream socket."""
+        sock = self.sock
+        assert sock is not None
         buf = bytearray()
         while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+            chunk = sock.recv(n - len(buf))
             if not chunk:
                 raise TransportError("Firewall closed connection mid-response")
             buf += chunk
         return bytes(buf)
 
-    def close(self):
+    def close(self) -> None:
         if self.sock:
             try:
                 self.sock.close()
@@ -108,9 +115,11 @@ class FirewallClient:
                 pass
             self._local_dgram_path = None
 
-    def __enter__(self):
+    def __enter__(self) -> "FirewallClient":
         self.connect()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: Optional[Type[BaseException]],
+                 exc_val: Optional[BaseException],
+                 exc_tb: Optional[TracebackType]) -> None:
         self.close()

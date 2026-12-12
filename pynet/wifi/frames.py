@@ -10,7 +10,7 @@ duration, sequence control and IE lengths are little-endian; EAPOL body
 lengths, key_info, key_length and PN-related fields are big-endian.
 """
 import struct
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import FrameError
 from ..headers.ethernet import bytes_to_mac, mac_to_bytes
@@ -213,7 +213,7 @@ class Dot11Header:
     def pack(self) -> bytes:
         out = struct.pack("<HH6s6s6sH", self.frame_control, self.duration,
                           self.addr1, self.addr2, self.addr3, self.seq_ctrl)
-        if self.a4_present:
+        if self.a4_present and self.addr4 is not None:
             out += self.addr4
         if self.qos:
             if self.qos_ctl is None:
@@ -427,7 +427,8 @@ def build_association_response(capability: int = 0x0011, status: int = 0,
 def build_reassociation_response(capability: int = 0x0011, status: int = 0,
                                  aid: int = 1,
                                  rates: Tuple[int, ...] = (0x82, 0x84, 0x8b, 0x96),
-                                 extra_ies: Tuple[Tuple[int, bytes], ...] = ()) -> bytes:
+                                 extra_ies: Tuple[Tuple[int, bytes], ...] = (),
+                                 ) -> bytes:
     return build_association_response(capability, status, aid, rates, extra_ies)
 
 
@@ -559,7 +560,7 @@ def build_key_body(key_type: int, key_info: int, key_length: int,
             + key_mic + struct.pack(">H", len(key_data)) + key_data)
 
 
-def parse_key_body(body: bytes) -> Dict:
+def parse_key_body(body: bytes) -> Dict[str, Any]:
     """Parse an EAPOL-Key frame body (everything after the 4-octet EAPOL hdr).
 
     Raises ValueError if the body is shorter than the fixed 77-octet portion.

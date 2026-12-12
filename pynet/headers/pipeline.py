@@ -1,8 +1,10 @@
 """Header transformation pipeline for multi-layer encapsulation."""
-from typing import List, Optional, Tuple, Callable
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .etherip import EtherIPHeader, decapsulate_etherip, encapsulate_etherip
+from .pppoe import PPPoEHeader, decapsulate_pppoe, encapsulate_pppoe
 from .vlan import VlanTag, apply_vlan_tags, strip_vlan_tags
-from .pppoe import PPPoEHeader, encapsulate_pppoe, decapsulate_pppoe
-from .etherip import EtherIPHeader, encapsulate_etherip, decapsulate_etherip
+
 
 class HeaderPipeline:
     """
@@ -30,7 +32,8 @@ class HeaderPipeline:
 
         # 1. PPPoE
         if self.pppoe is not None:
-            out = encapsulate_pppoe(out, session_id=self.pppoe.session_id, code=self.pppoe.code)
+            out = encapsulate_pppoe(out, session_id=self.pppoe.session_id,
+                                    code=self.pppoe.code)
 
         # 2. VLAN tags
         if self.vlan_tags:
@@ -51,7 +54,7 @@ class HeaderPipeline:
         Reverse transform: extracts metadata and returns inner Ethernet frame.
         """
         data = wire_bytes
-        meta = {}
+        meta: Dict[str, Any] = {}
 
         # 1. EtherIP
         if self.etherip is not None:

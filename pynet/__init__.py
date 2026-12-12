@@ -1,22 +1,22 @@
+from .bridge import BridgeStats, FirewallBridge
 from .errors import (
-    PyNetError,
-    FrameError,
-    CryptoError,
-    HandshakeError,
-    TransportError,
-    StateError,
     ConfigError,
-)
-from .headers import (
-    EthernetFrame,
-    VlanTag,
-    PPPoEHeader,
-    EtherIPHeader,
-    HeaderPipeline,
+    CryptoError,
+    FrameError,
+    HandshakeError,
+    PyNetError,
+    StateError,
+    TransportError,
 )
 from .firewall_client import FirewallClient
+from .headers import (
+    EtherIPHeader,
+    EthernetFrame,
+    HeaderPipeline,
+    PPPoEHeader,
+    VlanTag,
+)
 from .mock_firewall import MockFirewall
-from .bridge import FirewallBridge, BridgeStats
 
 __all__ = [
     'PyNetError',

@@ -31,9 +31,9 @@ from typing import Optional
 from ..errors import HandshakeError
 from .crypto import aes_key_wrap, eapol_key_mic
 from .frames import (
-    EID_VENDOR_SPECIFIC,
-    EAPOL_VERSION,
     EAPOL_KEY_TYPE_RSN,
+    EAPOL_VERSION,
+    EID_VENDOR_SPECIFIC,
     KEYDATA_KEY_ID,
     WPA_KEY_INFO_ACK,
     WPA_KEY_INFO_ENCR_KEY_DATA,

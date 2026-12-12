@@ -8,10 +8,9 @@ import hmac
 
 import pytest
 
-from pynet.wifi import crypto, frames, handshake, keys
+from pynet.wifi import crypto, handshake, keys
 from pynet.wifi.frames import (
     EAPOL_KEY_TYPE_RSN,
-    EAPOL_VERSION,
     KEYDATA_KEY_ID,
     build_ie,
 )

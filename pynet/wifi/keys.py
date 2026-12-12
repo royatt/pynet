@@ -210,16 +210,20 @@ def parse_rsn_ie(payload: bytes) -> dict:
     if len(payload) < need:
         raise FrameError("RSN IE too short")
     off = 0
-    (version,) = struct.unpack_from("<H", payload, off); off += 2
+    (version,) = struct.unpack_from("<H", payload, off)
+    off += 2
     if version != 1:
         raise FrameError(f"unsupported RSN version {version}")
-    group = payload[off:off + 4]; off += 4
-    (n_pair,) = struct.unpack_from("<H", payload, off); off += 2
+    group = payload[off:off + 4]
+    off += 4
+    (n_pair,) = struct.unpack_from("<H", payload, off)
+    off += 2
     if n_pair < 1 or off + 4 * n_pair > len(payload):
         raise FrameError("bad pairwise cipher count")
     pairwise = [payload[off + 4 * i:off + 4 * (i + 1)] for i in range(n_pair)]
     off += 4 * n_pair
-    (n_akm,) = struct.unpack_from("<H", payload, off); off += 2
+    (n_akm,) = struct.unpack_from("<H", payload, off)
+    off += 2
     if n_akm < 1 or off + 4 * n_akm > len(payload):
         raise FrameError("bad AKM count")
     akms = [payload[off + 4 * i:off + 4 * (i + 1)] for i in range(n_akm)]
@@ -227,9 +231,11 @@ def parse_rsn_ie(payload: bytes) -> dict:
     capability = 0
     pmkids = []
     if off + 2 <= len(payload):
-        (capability,) = struct.unpack_from("<H", payload, off); off += 2
+        (capability,) = struct.unpack_from("<H", payload, off)
+        off += 2
         if off + 2 <= len(payload):
-            (n_pmkid,) = struct.unpack_from("<H", payload, off); off += 2
+            (n_pmkid,) = struct.unpack_from("<H", payload, off)
+            off += 2
             if n_pmkid and off + 16 * n_pmkid <= len(payload):
                 pmkids = [payload[off + 16 * i:off + 16 * (i + 1)]
                           for i in range(n_pmkid)]

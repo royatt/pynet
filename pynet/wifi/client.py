@@ -27,8 +27,10 @@ import selectors
 import socket
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from types import TracebackType
+from typing import Any, Dict, List, Optional, Tuple, Type
 
+from ..errors import ConfigError, FrameError, StateError
 from .crypto import aes_key_unwrap, ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
     EAPOL_TYPE_KEY,
@@ -37,8 +39,8 @@ from .frames import (
     FCTL_PROTECTED,
     FTYPE_MGMT,
     KEYDATA_GROUP_KEY,
-    STYPE_ASSOC_RESP,
     STYPE_ASSOC_REQ,
+    STYPE_ASSOC_RESP,
     STYPE_AUTH,
     STYPE_BEACON,
     STYPE_DEAUTH,
@@ -51,17 +53,16 @@ from .frames import (
     build_deauth,
     eapol_data_frame,
     is_mgmt,
-    parse_ies,
     parse_authentication,
     parse_beacon,
     parse_deauth,
     parse_eapol_header,
+    parse_ies,
     parse_key_body,
     unwrap_eapol_80211,
 )
 from .handshake import build_m2, build_m4, verify_mic
 from .keys import build_rsn_ie, derive_pmk, derive_ptk
-from ..errors import ConfigError, FrameError, StateError
 from .role import AirSocket, ConnectionClosed, ReplayWindow, random_mac
 from .uplink import Uplink
 
@@ -157,12 +158,13 @@ class MockSTA:
     # lifecycle
     # ------------------------------------------------------------------
 
-    def start(self):
+    def start(self) -> None:
         """Connect (path mode) and start the loop thread."""
         try:
             if self._sock_arg is not None:
                 self._link = AirSocket(self._sock_arg)
             else:
+                assert self.socket_path is not None  # ctor: exactly one source
                 self._link = AirSocket.connect(self.socket_path)
             self.running = True
             self._thread = threading.Thread(target=self._run, daemon=True)
@@ -171,7 +173,7 @@ class MockSTA:
             self._shutdown()
             raise
 
-    def stop(self):
+    def stop(self) -> None:
         """Stop the loop and close the link.  Idempotent."""
         self.running = False
         if self._thread is not None:
@@ -179,7 +181,7 @@ class MockSTA:
             self._thread = None
         self._shutdown()
 
-    def _shutdown(self):
+    def _shutdown(self) -> None:
         if self._link is not None:
             self._link.close()
             self._link = None
@@ -187,11 +189,13 @@ class MockSTA:
             self._uplink.close()
             self._uplink = None
 
-    def __enter__(self):
+    def __enter__(self) -> "MockSTA":
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type: Optional[Type[BaseException]],
+                 exc_val: Optional[BaseException],
+                 exc_tb: Optional[TracebackType]) -> None:
         self.stop()
 
     # ------------------------------------------------------------------
@@ -207,7 +211,7 @@ class MockSTA:
         """Block until a beacon with the configured SSID arrives."""
         return self._beacon_event.wait(timeout)
 
-    def deauth(self, reason: int = 3):
+    def deauth(self, reason: int = 3) -> None:
         """Send a deauth frame and tear the session down locally."""
         assert self._link is not None and self.ap_addr
         self._send_mgmt(STYPE_DEAUTH, build_deauth(reason))
@@ -223,7 +227,7 @@ class MockSTA:
     # secured data path
     # ------------------------------------------------------------------
 
-    def send_ethernet(self, eth: bytes):
+    def send_ethernet(self, eth: bytes) -> None:
         """Send one Ethernet frame to the AP (STA -> DS).
 
         Secured networks encrypt and authenticate it under the station
@@ -262,15 +266,17 @@ class MockSTA:
     # event loop
     # ------------------------------------------------------------------
 
-    def _record_error(self, exc: BaseException):
+    def _record_error(self, exc: BaseException) -> None:
         with self._lock:
             if self.error is None:
                 self.error = exc
 
-    def _run(self):
+    def _run(self) -> None:
+        link = self._link
+        assert link is not None  # start() connects before the thread runs
         sel = selectors.DefaultSelector()
         try:
-            sel.register(self._link.sock, selectors.EVENT_READ, "air")
+            sel.register(link.sock, selectors.EVENT_READ, "air")
             if self._uplink is not None:
                 sel.register(self._uplink.fileno, selectors.EVENT_READ,
                              "uplink")
@@ -281,7 +287,7 @@ class MockSTA:
                     if key.data == "uplink":
                         self._pump_uplink_to_air()
                     else:
-                        for frame in self._link.poll_frames(timeout=0.0):
+                        for frame in link.poll_frames(timeout=0.0):
                             try:
                                 self._handle_frame(frame)
                             except ValueError:
@@ -306,7 +312,7 @@ class MockSTA:
         finally:
             sel.close()
 
-    def _pump_data_to_uplink(self):
+    def _pump_data_to_uplink(self) -> None:
         """Bridged mode: hand decrypted air frames to the wired side."""
         if self._uplink is None:
             return
@@ -327,7 +333,7 @@ class MockSTA:
                 return
             self.data_to_uplink += 1
 
-    def _pump_uplink_to_air(self):
+    def _pump_uplink_to_air(self) -> None:
         """Bridged mode: send wired-side frames to the AP."""
         assert self._uplink is not None
         while self.running:
@@ -355,7 +361,7 @@ class MockSTA:
         self._tx_seq = (self._tx_seq + 1) & 0xFFF
         return self._tx_seq
 
-    def _send_mgmt(self, subtype: int, body: bytes):
+    def _send_mgmt(self, subtype: int, body: bytes) -> None:
         assert self._link is not None and self.ap_addr
         fc = FTYPE_MGMT | subtype
         seq = self._next_seq()
@@ -363,12 +369,12 @@ class MockSTA:
                             (seq << 4) & 0xFFF0).pack() + body
         self._link.send(frame)
 
-    def _send_eapol(self, eapol: bytes):
+    def _send_eapol(self, eapol: bytes) -> None:
         assert self._link is not None and self.ap_addr
         self._link.send(eapol_data_frame(self.ap_addr, self.addr, eapol,
                                          to_sta=False, seq=self._next_seq()))
 
-    def _handle_frame(self, frame: bytes):
+    def _handle_frame(self, frame: bytes) -> None:
         if len(frame) < 24:
             raise FrameError("frame too short")
         fc = int.from_bytes(frame[0:2], "little")
@@ -395,7 +401,7 @@ class MockSTA:
                 self._handle_eapol(eapol)
 
     def _handle_data(self, frame: bytes, fc: int, hdr: Dot11Header,
-                     body: bytes):
+                     body: bytes) -> None:
         """AP -> STA user traffic: pick the key, replay-check, decrypt."""
         if self._open_mode:
             if fc & FCTL_PROTECTED:
@@ -436,13 +442,13 @@ class MockSTA:
     # connection sequence
     # ------------------------------------------------------------------
 
-    def _handle_beacon(self, body: bytes):
+    def _handle_beacon(self, body: bytes) -> None:
         parsed = parse_beacon(body)
         if parsed["ssid"] == self.ssid:
             self.last_beacon = parsed
             self._beacon_event.set()
 
-    def _handle_auth_response(self, body: bytes):
+    def _handle_auth_response(self, body: bytes) -> None:
         parsed = parse_authentication(body)
         if parsed["status_code"] != 0:
             self._record_error(
@@ -459,7 +465,7 @@ class MockSTA:
                                       ssid=self.ssid, rates=self._rates,
                                       extra_ies=extra_ies))
 
-    def _handle_assoc_response(self, body: bytes):
+    def _handle_assoc_response(self, body: bytes) -> None:
         _cap, status, aid = _parse_assoc_resp(body)
         if status != 0:
             self._record_error(
@@ -481,7 +487,7 @@ class MockSTA:
             return
         self.state = _STATE_M1  # waiting for M1
 
-    def _handle_deauth(self, reason: int):
+    def _handle_deauth(self, reason: int) -> None:
         _LOG.warning("deauthenticated by AP (reason %d)", reason)
         self.deauth_reason = reason
         self.state = _STATE_DOWN
@@ -490,7 +496,7 @@ class MockSTA:
     # 4-way handshake (supplicant side)
     # ------------------------------------------------------------------
 
-    def _handle_eapol(self, eapol: bytes):
+    def _handle_eapol(self, eapol: bytes) -> None:
         version, pkt_type, _ = parse_eapol_header(eapol)
         if version != 2 or pkt_type != EAPOL_TYPE_KEY:
             return
@@ -501,10 +507,11 @@ class MockSTA:
             self._handle_m3(eapol, kb)
         # M2/M4 received by a supplicant are not expected in infrastructure.
 
-    def _handle_m1(self, eapol: bytes, kb: dict):
+    def _handle_m1(self, eapol: bytes, kb: Dict[str, Any]) -> None:
         self.anonce = kb["nonce"]
         self.snonce = os.urandom(32)
         if not self.pmk:
+            assert self.passphrase is not None  # M1 only on WPA-configured STA
             self.pmk = derive_pmk(self.passphrase, self.ssid)
         kck, kek, tk = derive_ptk(self.pmk, self.ap_addr, self.addr,
                                   self.anonce, self.snonce)
@@ -514,7 +521,7 @@ class MockSTA:
                                   self.rsn_ie))
         self.state = _STATE_M3
 
-    def _handle_m3(self, eapol: bytes, kb: dict):
+    def _handle_m3(self, eapol: bytes, kb: Dict[str, Any]) -> None:
         if not verify_mic(self.kck, eapol):
             self._record_error(RuntimeError("M3 MIC verification failed"))
             self.state = _STATE_DOWN

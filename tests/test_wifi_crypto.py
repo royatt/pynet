@@ -9,10 +9,10 @@ import struct
 
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from wifi_vectors import CCM_VECTORS, KWP_VECTORS
 
 from pynet.wifi import crypto
 from pynet.wifi.frames import build_data_frame
-from wifi_vectors import CCM_VECTORS, KWP_VECTORS
 
 AA = bytes.fromhex("0200000000aa")
 STA = bytes.fromhex("0200000000bb")

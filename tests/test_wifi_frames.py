@@ -3,10 +3,7 @@ import struct
 
 import pytest
 
-from pynet.wifi import frames
 from pynet.wifi.frames import (
-    AirDecoder,
-    Dot11Header,
     EID_ERP_INFO,
     EID_RSN,
     EID_SSID,
@@ -14,6 +11,8 @@ from pynet.wifi.frames import (
     LLC_SNAP_EAPOL,
     MAX_AIR_FRAME_LEN,
     STYPE_QOS_DATA,
+    AirDecoder,
+    Dot11Header,
     build_association_request,
     build_association_response,
     build_authentication,
@@ -30,6 +29,7 @@ from pynet.wifi.frames import (
     build_reassociation_request,
     eapol_data_frame,
     find_ie,
+    pack_air_frame,
     parse_association_request,
     parse_authentication,
     parse_beacon,
@@ -38,7 +38,6 @@ from pynet.wifi.frames import (
     parse_ies,
     parse_key_body,
     parse_probe_request,
-    pack_air_frame,
     unwrap_eapol_80211,
     wrap_eapol_80211,
 )

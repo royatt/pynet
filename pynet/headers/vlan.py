@@ -3,11 +3,13 @@ import struct
 from typing import List, Tuple
 
 from ..errors import FrameError
-from .ethernet import ETHERTYPE_VLAN, ETHERTYPE_QINQ
+from .ethernet import ETHERTYPE_QINQ, ETHERTYPE_VLAN
+
 
 class VlanTag:
     """Represents an 802.1Q or 802.1ad VLAN tag."""
-    def __init__(self, vid: int = 1, pcp: int = 0, dei: int = 0, tpid: int = ETHERTYPE_VLAN):
+    def __init__(self, vid: int = 1, pcp: int = 0, dei: int = 0,
+                 tpid: int = ETHERTYPE_VLAN):
         if not (0 <= vid <= 4095):
             raise FrameError(f"VLAN ID must be 0-4095, got {vid}")
         if not (0 <= pcp <= 7):

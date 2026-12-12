@@ -1,8 +1,8 @@
-from .ethernet import EthernetFrame, mac_to_bytes, bytes_to_mac
-from .vlan import VlanTag, apply_vlan_tags, strip_vlan_tags
-from .pppoe import PPPoEHeader, encapsulate_pppoe, decapsulate_pppoe
-from .etherip import EtherIPHeader, encapsulate_etherip, decapsulate_etherip
+from .etherip import EtherIPHeader, decapsulate_etherip, encapsulate_etherip
+from .ethernet import EthernetFrame, bytes_to_mac, mac_to_bytes
 from .pipeline import HeaderPipeline
+from .pppoe import PPPoEHeader, decapsulate_pppoe, encapsulate_pppoe
+from .vlan import VlanTag, apply_vlan_tags, strip_vlan_tags
 
 __all__ = [
     'EthernetFrame',

@@ -8,6 +8,7 @@ import os
 import socket
 import threading
 import uuid
+
 import pytest
 
 from pynet.firewall_client import FirewallClient

@@ -16,9 +16,10 @@ import socket
 import threading
 import time
 import uuid
+
 import pytest
 
-from pynet import FirewallBridge, MockFirewall, HeaderPipeline
+from pynet import FirewallBridge, HeaderPipeline, MockFirewall
 from pynet.headers import EthernetFrame
 
 # Generous bound for events that must happen on a healthy failure path;
@@ -98,7 +99,7 @@ def test_missing_firewall_fails_immediately():
     absent = f"/tmp/fw_fail_absent_{os.getpid()}_{uuid.uuid4().hex[:8]}.sock"
     start = time.monotonic()
     with pytest.raises(FileNotFoundError):
-        with FirewallBridge(firewall_socket_path=absent) as bridge:
+        with FirewallBridge(firewall_socket_path=absent):
             pytest.fail("bridge started against a missing firewall socket")
     assert time.monotonic() - start < 5.0
 
