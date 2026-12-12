@@ -7,6 +7,11 @@ BSSID, open-system authentication, association with the RSN IE, then the
 unwrap + GTK extraction, M4.  Every received EAPOL-Key MIC is verified;
 a mismatch is recorded on :attr:`error` and the handshake aborts.
 
+Once secured, :meth:`~pynet.wifi.client.MockSTA.send_ethernet` encrypts
+and sends Ethernet frames under the station TK, and received CCMP data
+frames (TK for unicast, GTK for broadcast/multicast, each with its own
+replay window) are decrypted into a queue drained by :meth:`poll_data`.
+
 Like the AP, lifecycle mirrors :class:`pynet.mock_firewall.MockFirewall`
 (daemon loop thread, idempotent ``stop()``, context manager).  Connect
 to a listening AP via ``socket_path=``, or take a pre-connected ``sock=``
@@ -16,13 +21,14 @@ import os
 import socket
 import threading
 import time
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
-from .crypto import aes_key_unwrap
+from .crypto import aes_key_unwrap, ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
     EAPOL_TYPE_KEY,
     EID_RSN,
     EID_VENDOR_SPECIFIC,
+    FCTL_PROTECTED,
     FTYPE_MGMT,
     KEYDATA_GROUP_KEY,
     STYPE_ASSOC_RESP,
@@ -35,6 +41,7 @@ from .frames import (
     Dot11Header,
     build_association_request,
     build_authentication,
+    build_data_frame,
     build_deauth,
     eapol_data_frame,
     is_mgmt,
@@ -48,7 +55,7 @@ from .frames import (
 )
 from .handshake import build_m2, build_m4, verify_mic
 from .keys import build_rsn_ie, derive_pmk, derive_ptk
-from .role import AirSocket, ConnectionClosed, random_mac
+from .role import AirSocket, ConnectionClosed, ReplayWindow, random_mac
 
 _SELECT_TIMEOUT = 0.05
 _JOIN_TIMEOUT = 3.0
@@ -110,11 +117,19 @@ class MockSTA:
         self.tk: bytes = b""
         self.gtk: bytes = b""
         self.last_beacon: Optional[dict] = None
-        self.data_frames = 0
+        self.data_frames = 0  # Ethernet frames delivered to the queue
+        self.data_decrypt_failures = 0
+        self.data_replay_failures = 0
+        self.data_dropped = 0
         self.malformed_frames = 0
         self._tx_seq = 0
+        self._tx_pn = 0
+        self._rx_tk_window = ReplayWindow()   # pairwise (unicast) replay
+        self._rx_gtk_window = ReplayWindow()  # group (broadcast/multicast)
+        self._data_queue: List[bytes] = []
         self._beacon_event = threading.Event()
         self._handshake_event = threading.Event()
+        self._data_event = threading.Event()
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -172,6 +187,42 @@ class MockSTA:
         self._send_mgmt(STYPE_DEAUTH, build_deauth(reason))
         self.deauth_reason = reason
         self.state = _STATE_DOWN
+
+    # ------------------------------------------------------------------
+    # secured data path
+    # ------------------------------------------------------------------
+
+    def send_ethernet(self, eth: bytes):
+        """Encrypt and send one Ethernet frame to the AP (STA -> DS).
+
+        Raises ``RuntimeError`` unless the 4-way handshake completed, and
+        ``ValueError`` on frames too short to carry MAC addresses.
+        """
+        if self.state != _STATE_SECURED:
+            raise RuntimeError("station is not secured")
+        assert self._link is not None and self.ap_addr
+        if len(eth) < 14:
+            raise ValueError("Ethernet frame too short")
+        self._tx_pn += 1
+        pn = self._tx_pn.to_bytes(6, "big")
+        # ToDS infrastructure addressing: A1=BSSID, A2=SA, A3=DA.
+        plain = build_data_frame(self.ap_addr, self.addr, eth[0:6], eth,
+                                 seq=self._next_seq(), to_ds=True,
+                                 qos_ctl=0)
+        frame = ccmp_encrypt(self.tk, plain, pn, self.addr)
+        self._link.send(frame)
+
+    def wait_data(self, timeout: float) -> bool:
+        """Block until at least one Ethernet frame is queued."""
+        return self._data_event.wait(timeout)
+
+    def poll_data(self) -> List[bytes]:
+        """Return every queued Ethernet frame and clear the queue."""
+        with self._lock:
+            out, self._data_queue = self._data_queue, []
+        if out:
+            self._data_event.clear()
+        return out
 
     # ------------------------------------------------------------------
     # event loop
@@ -249,9 +300,38 @@ class MockSTA:
         else:
             eapol = unwrap_eapol_80211(body)
             if eapol is None:
-                self.data_frames += 1
+                self._handle_data(frame, fc, hdr, body)
             else:
                 self._handle_eapol(eapol)
+
+    def _handle_data(self, frame: bytes, fc: int, hdr: Dot11Header,
+                     body: bytes):
+        """AP -> STA user traffic: pick the key, replay-check, decrypt."""
+        if not (fc & FCTL_PROTECTED) or self.state != _STATE_SECURED:
+            self.data_dropped += 1
+            return
+        if hdr.addr1 == self.addr:
+            key, window = self.tk, self._rx_tk_window
+        else:
+            key, window = self.gtk, self._rx_gtk_window
+        if not key:
+            self.data_dropped += 1
+            return
+        if len(body) < 8:
+            raise ValueError("data frame too short for a CCMP header")
+        pn = ccmp_header_to_pn(body[:8])
+        if not window.check_and_mark(int.from_bytes(pn, "big")):
+            self.data_replay_failures += 1
+            return
+        try:
+            plain = ccmp_decrypt(key, frame, pn, ta=hdr.addr2)
+        except ValueError:
+            self.data_decrypt_failures += 1
+            return
+        with self._lock:
+            self._data_queue.append(plain[hdr.body_offset:])
+        self.data_frames += 1
+        self._data_event.set()
 
     # ------------------------------------------------------------------
     # connection sequence

@@ -9,7 +9,7 @@ import os
 import select
 import socket
 import threading
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Tuple
 
 from .frames import AirDecoder, pack_air_frame
@@ -18,12 +18,14 @@ __all__ = [
     "BROADCAST_ADDR",
     "AirSocket",
     "ConnectionClosed",
+    "ReplayWindow",
     "StaSession",
     "random_mac",
 ]
 
 _RECV_CHUNK = 65536
 BROADCAST_ADDR = b"\xff" * 6
+_WINDOW_BITS = 64  # kernel ieee80211 replay check: 64-packet sliding window
 
 
 def random_mac() -> bytes:
@@ -35,6 +37,40 @@ def random_mac() -> bytes:
 
 class ConnectionClosed(ConnectionError):
     """Raised when the peer of an :class:`AirSocket` goes away."""
+
+
+@dataclass
+class ReplayWindow:
+    """Sliding-window CCMP replay check (kernel-style 64-PN window).
+
+    ``newest`` is the highest PN accepted so far (-1 before anything
+    arrived); ``seen`` is a bitmask where bit ``i`` marks PN ``newest - i``
+    as already consumed.  :meth:`check_and_mark` records fresh PNs and
+    rejects duplicates and packets older than the window.
+    """
+
+    newest: int = -1
+    seen: int = 0
+
+    def check_and_mark(self, pn: int) -> bool:
+        """True when ``pn`` is fresh (and now recorded); False on replay."""
+        if pn < 0 or pn == self.newest:
+            return False
+        delta = self.newest - pn
+        if delta >= _WINDOW_BITS:
+            return False  # too old: outside the window
+        if delta > 0:
+            if (self.seen >> delta) & 1:
+                return False  # duplicate inside the window
+            self.seen |= 1 << delta
+            return True
+        shift = pn - self.newest
+        if shift >= _WINDOW_BITS:
+            self.seen = 1
+        else:
+            self.seen = ((self.seen << shift) | 1) & ((1 << _WINDOW_BITS) - 1)
+        self.newest = pn
+        return True
 
 
 class AirSocket:
@@ -145,6 +181,8 @@ class StaSession:
     kek: bytes = b""
     tk: bytes = b""
     gtk: bytes = b""
+    tx_pn: int = 0  # last AP->STA unicast PN used (0 = nothing sent yet)
+    rx_window: ReplayWindow = field(default_factory=ReplayWindow)
 
     def snapshot(self) -> Dict:
         """Plain dict of every field, for test assertions."""

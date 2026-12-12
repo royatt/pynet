@@ -14,6 +14,12 @@ and the first fatal loop error is recorded on :attr:`error` instead of
 dying silently.  A pre-connected socket (``socketpair`` end) can be passed
 via ``sock=`` for in-process e2e tests; otherwise ``socket_path=`` makes
 the AP a server that accepts one STA link per connection.
+
+Once a station is secured, user traffic rides CCMP: STA->AP data frames
+are replay-checked and decrypted with the station's TK and bridged to the
+optional wired-side :class:`~pynet.wifi.uplink.Uplink` (``stop()`` closes
+it), while uplink frames fan out to secured stations — GTK for
+broadcast/multicast destinations, the per-station TK for unicast.
 """
 import os
 import selectors
@@ -22,6 +28,7 @@ import threading
 import time
 from typing import Dict, Optional, Tuple
 
+from .crypto import ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
 from .frames import (
     AKM_PSK,
     CIPHER_CCMP,
@@ -29,6 +36,7 @@ from .frames import (
     Dot11Header,
     EID_RSN,
     EAPOL_TYPE_KEY,
+    FCTL_PROTECTED,
     FTYPE_MGMT,
     STYPE_ASSOC_REQ,
     STYPE_ASSOC_RESP,
@@ -41,6 +49,7 @@ from .frames import (
     build_association_response,
     build_authentication,
     build_beacon,
+    build_data_frame,
     build_deauth,
     build_disassoc,
     build_ie,
@@ -58,6 +67,7 @@ from .frames import (
 from .handshake import build_m1, build_m3, replay_counter_bytes, verify_mic
 from .keys import build_rsn_ie, derive_gtk, derive_pmk, derive_ptk, parse_rsn_ie
 from .role import BROADCAST_ADDR, AirSocket, ConnectionClosed, StaSession, random_mac
+from .uplink import Uplink
 
 # 802.11 status codes used by the mock (hostap uses finer-grained ones;
 # the mock only needs "accepted" vs "rejected").
@@ -85,6 +95,7 @@ class MockAP:
                  bssid: Optional[bytes] = None,
                  socket_path: Optional[str] = None,
                  sock: Optional[socket.socket] = None,
+                 uplink: Optional[Uplink] = None,
                  beacon_interval: float = 0.1,
                  group_cipher: bytes = CIPHER_TKIP,
                  pairwise: Tuple[bytes, ...] = (CIPHER_CCMP,),
@@ -109,6 +120,7 @@ class MockAP:
         self.bssid = bssid if bssid is not None else random_mac()
         self.socket_path = socket_path
         self.beacon_interval = beacon_interval
+        self._uplink = uplink
         self.rsn_ie = build_rsn_ie(group_cipher, pairwise, akms, capability)
         self.key_index = key_index
         self._sock_arg = sock
@@ -128,6 +140,7 @@ class MockAP:
         self._fixed_link: Optional[AirSocket] = None
         self._thread: Optional[threading.Thread] = None
         self._tx_seq = 0
+        self._mcast_pn = 0  # shared GTK TX packet number (one per BSS)
         self._next_aid = 1
         self._next_beacon = 0.0
 
@@ -141,6 +154,12 @@ class MockAP:
         self.replay_failures = 0
         self.unexpected_eapol = 0
         self.data_dropped = 0
+        self.data_frames = 0
+        self.data_decrypt_failures = 0
+        self.data_replay_failures = 0
+        self.air_to_uplink = 0
+        self.uplink_to_air = 0
+        self.uplink_dropped = 0
         self.malformed_frames = 0
         self.handshakes_completed = 0
 
@@ -192,6 +211,9 @@ class MockAP:
             self._links.clear()
         for link in links:
             link.close()
+        if self._uplink is not None:
+            self._uplink.close()
+            self._uplink = None
         if self._fixed_link is not None:
             self._fixed_link.close()
             self._fixed_link = None
@@ -238,11 +260,16 @@ class MockAP:
             elif self._fixed_link is not None:
                 sel.register(self._fixed_link.sock, selectors.EVENT_READ,
                              self._fixed_link)
+            if self._uplink is not None:
+                sel.register(self._uplink.fileno, selectors.EVENT_READ,
+                             "uplink")
             self._next_beacon = time.monotonic()
             while self.running:
                 for key, _events in sel.select(timeout=_SELECT_TIMEOUT):
                     if key.data == "listen":
                         self._accept(sel)
+                    elif key.data == "uplink":
+                        self._handle_uplink(sel, key)
                     else:
                         link = key.data
                         if link not in self._links:
@@ -359,12 +386,100 @@ class MockAP:
                 self.malformed_frames += 1
         else:
             # Data frames carry EAPOL during the handshake; anything else
-            # is user traffic (the CCMP data path lands in Phase 3).
+            # is CCMP user traffic on the secured data path.
             eapol = unwrap_eapol_80211(body)
             if eapol is None:
-                self.data_dropped += 1
+                self._handle_data(session, frame, fc, hdr, body)
             else:
                 self._handle_eapol(link, session, eapol)
+
+    def _handle_data(self, session: StaSession, frame: bytes, fc: int,
+                     hdr: Dot11Header, body: bytes):
+        """STA -> AP user traffic: replay-check, decrypt, forward uplink."""
+        if not (fc & FCTL_PROTECTED) or not session.secured or not session.tk:
+            self.data_dropped += 1
+            return
+        if len(body) < 8:
+            raise ValueError("data frame too short for a CCMP header")
+        pn = ccmp_header_to_pn(body[:8])
+        if not session.rx_window.check_and_mark(int.from_bytes(pn, "big")):
+            self.data_replay_failures += 1
+            return
+        try:
+            plain = ccmp_decrypt(session.tk, frame, pn, ta=hdr.addr2)
+        except ValueError:
+            self.data_decrypt_failures += 1
+            return
+        self.data_frames += 1
+        eth = plain[hdr.body_offset:]
+        if self._uplink is None:
+            self.data_dropped += 1  # nowhere to forward
+            return
+        self._uplink.send(eth)
+        self.air_to_uplink += 1
+
+    # ------------------------------------------------------------------
+    # uplink (wired side) -> air
+    # ------------------------------------------------------------------
+
+    def _handle_uplink(self, sel: selectors.DefaultSelector, key):
+        """Drain the wired endpoint; fatal errors kill just the uplink."""
+        assert self._uplink is not None
+        try:
+            while True:
+                self._uplink_frame(self._uplink.read())
+        except BlockingIOError:
+            return  # drained for this round
+        except (ConnectionClosed, OSError) as exc:
+            self._record_error(exc)
+            try:
+                sel.unregister(key.fileobj)
+            except (KeyError, ValueError):
+                pass
+
+    def _uplink_frame(self, eth: bytes):
+        """Forward one Ethernet frame from the wired side to the air.
+
+        Broadcast/multicast destinations fan out to every secured station
+        under the GTK (shared PN counter); unicast destinations go to the
+        one matching station under its TK.  The mock is a hub: no MAC
+        learning, no filtering.
+        """
+        if len(eth) < 14:
+            self.malformed_frames += 1
+            return
+        dst, src = eth[0:6], eth[6:12]
+        with self._lock:
+            sessions = [(link, s) for link, s in self._links.items()
+                        if s.associated and s.secured]
+        targets = []
+        if dst[0] & 0x01:  # multicast or broadcast: GTK to everyone
+            self._mcast_pn += 1
+            pn = self._mcast_pn.to_bytes(6, "big")
+            targets = [(link, s, s.gtk, pn) for link, s in sessions]
+        else:
+            for link, s in sessions:
+                if s.sta_addr == dst:
+                    s.tx_pn += 1
+                    targets.append((link, s, s.tk,
+                                    s.tx_pn.to_bytes(6, "big")))
+        if not targets:
+            self.uplink_dropped += 1
+            return
+        for link, _session, key, pn in targets:
+            try:
+                self._send_data(link, dst, src, eth, key, pn)
+            except OSError:
+                self.uplink_dropped += 1
+
+    def _send_data(self, link: AirSocket, dst: bytes, src: bytes,
+                   eth: bytes, key: bytes, pn: bytes):
+        plain = build_data_frame(dst, self.bssid, src, eth,
+                                 seq=self._next_seq(), from_ds=True,
+                                 qos_ctl=0)
+        frame = ccmp_encrypt(key, plain, pn, self.bssid)
+        link.send(frame)
+        self.uplink_to_air += 1
 
     def _send_mgmt(self, link: AirSocket, session: StaSession,
                    subtype: int, body: bytes):
