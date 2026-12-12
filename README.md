@@ -65,6 +65,13 @@ uv pip install -e ".[dev]"
 pytest
 ```
 
+### 3. Smoke-Test the Installed Package
+
+```bash
+pynet selftest   # rootless WPA2 handshake sanity check
+pynet bench      # informational mock air-link throughput
+```
+
 ---
 
 ## Test Usage Example

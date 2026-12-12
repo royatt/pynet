@@ -37,5 +37,6 @@ ENV/
 
 # Testing & cache
 .pytest_cache/
+.hypothesis/
 .coverage
 htmlcov/

@@ -1,3 +1,6 @@
+"""pynet: rootless full-session network testing harness + mock Wi-Fi toolkit."""
+__version__ = "0.2.0"
+
 from .bridge import BridgeStats, FirewallBridge
 from .errors import (
     ConfigError,
@@ -20,6 +23,7 @@ from .hooks import HookRegistry
 from .mock_firewall import MockFirewall
 
 __all__ = [
+    '__version__',
     'PyNetError',
     'FrameError',
     'CryptoError',

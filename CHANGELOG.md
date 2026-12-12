@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+No release was tagged before 0.2.0; the pre-release development history
+(2026-10-22 .. 2026-12-11) is summarized under [Unreleased-era
+development](#pre-release-development-2026-10-22--2026-12-11).
+
+## [0.2.0] - 2026-12-12
+
+First packaged release. Minor bump from the pre-release series: the API
+gained new public surface (typing gate, config dataclasses, hooks,
+`Transport`, `inject_raw`, CLI) without breaking changes.
+
+### Added
+
+- **Typing gate** (`5be812a`): `py.typed` marker, full annotations across
+  `pynet/` and `pynet/wifi/`; mypy (`disallow_untyped_defs`) and ruff
+  (`target-version = py38`, E/F/W/I/B) run clean over the package and
+  tests.
+- **Error hierarchy, logging, stats** (`3dfd02e`): `PyNetError` root with
+  `FrameError`/`CryptoError`/`ConfigError`/`HandshakeError` (also
+  `ValueError`), `TransportError` (also `ConnectionError`), and
+  `StateError` (also `RuntimeError`); per-module loggers; `stats()`
+  snapshots on the mock AP/STA and bridge.
+- **Config dataclasses, event hooks, raw injection** (`c778be4`):
+  `APConfig`/`STAConfig` with `to_kwargs()`; `HookRegistry` exposed as
+  `ap.hooks`/`sta.hooks` (`add`/`remove`/`fire`, fire snapshots
+  listeners and never raises); `inject_raw()` via a deque plus
+  `os.pipe()` self-pipe for raw air-frame injection in tests.
+- **Transport abstraction + kernel-TCP air link** (`8eec8a1`):
+  `Transport` protocol, `UnixPathTransport` (historic `socket_path=`
+  behavior factored out) and `TcpTransport` (real AF_INET, `TCP_NODELAY`,
+  configurable host/port, `port=0` ephemeral reported via `.port`).
+  `MockAP`/`MockSTA` accept `transport=` alongside `socket_path=`/`sock=`
+  (exactly one source, else `ConfigError`); role logic unchanged.
+- **Packaging & CI hygiene** (this release): single-source
+  `pynet.__version__` consumed by `pyproject.toml` via
+  `[tool.setuptools.dynamic]`; `pynet` CLI (`version`, `selftest`,
+  `bench`) via `[project.scripts]`; pytest `bench` marker registered and
+  applied to the sustained-throughput tests (`-m 'not bench'` deselects
+  them); hypothesis property tests for the crypto primitives, PN framing,
+  management-frame builders, the RSN IE, the replay window, and the
+  air-link decoder.
+
+## Pre-release development (2026-10-22 .. 2026-12-11)
+
+- `a984f77` initial commit; `b221e44` encapsulation pipeline (VLAN,
+  PPPoE, EtherIP); `954d248` UNIX-socket firewall client + conntracking
+  mock; `b6b4055` rootless dual-TAP bridge and netns runner; `eb911e8`
+  end-to-end TCP session tests.
+- `8f310f2` exec a fresh interpreter for endpoints instead of forking a
+  multi-threaded process; `82908d7` `uv.lock` for reproducible runs;
+  `af4aa43` deterministic framing, ready handshakes, loud failure
+  propagation; `33f8695`/`87d232b` expanded coverage.
+- Wi-Fi toolkit (`ddd1d44` .. `1f65ea6`): CCMP/KWP/PRF crypto and RFC
+  vectors, 802.11 codecs, RSN key setup, EAPOL builders, mock AP/STA
+  roles with a full WPA2-PSK handshake over air sockets, CCMP data path
+  and wired uplink, open-network BSS and bridged STA mode, backpressure
+  hardening, wire-protocol spec, and the sustained-throughput check.

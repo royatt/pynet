@@ -13,6 +13,8 @@ allowed to catch up between them.
 import socket
 import time
 
+import pytest
+
 from pynet.wifi.ap import MockAP
 from pynet.wifi.client import MockSTA
 from pynet.wifi.uplink import Uplink
@@ -76,6 +78,7 @@ def _mbits(frames, dt):
     return frames * FRAME_SIZE * 8 / dt / 1e6
 
 
+@pytest.mark.bench
 def test_throughput_sta_to_wired():
     ap = sta = up_test = a = b = None
     try:
@@ -110,6 +113,7 @@ def test_throughput_sta_to_wired():
         f"{_mbits(FRAME_COUNT, dt):.1f} Mbps < {TARGET_MBPS} ({detail})")
 
 
+@pytest.mark.bench
 def test_throughput_wired_to_sta():
     ap = sta = up_test = a = b = None
     try:

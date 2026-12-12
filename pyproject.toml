@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pynet"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Rootless full-session TCP/UDP traffic generator with custom L2/L3 encapsulation for DPDK / Firewall UNIX socket testing"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -12,12 +12,19 @@ dependencies = [
     "cryptography>=47.0.0",
 ]
 
+[project.scripts]
+pynet = "pynet.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
     "mypy>=1.8.0",
     "ruff>=0.4.0",
+    "hypothesis>=6.0.0",
 ]
+
+[tool.setuptools.dynamic]
+version = {attr = "pynet.__version__"}
 
 [tool.setuptools.package-data]
 pynet = ["py.typed"]
@@ -55,4 +62,7 @@ pythonpath = ["."]
 # from silently creeping back in.
 filterwarnings = [
     "error",
+]
+markers = [
+    "bench: sustained-throughput benchmarks; timing-sensitive, deselect with -m 'not bench'",
 ]
