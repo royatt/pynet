@@ -9,7 +9,9 @@ emitted by os.fork() on Python >= 3.12 is about.
 
 The child sets up an unprivileged user+network namespace with a TAP
 interface, passes the TAP file descriptor back to the parent over the
-control socket, then runs the client or server endpoint protocol.
+control socket, then runs the client or server endpoint protocol.  Or,
+on command ``X``, replaces its process image with an argv supplied by
+the parent (netns.child_exec), e.g. to run iperf3 inside the namespace.
 
 Usage (all arguments provided by the parent):
     python _endpoint_child.py <name> <ip> <mac> <peer_ip> <peer_mac> \
@@ -105,7 +107,8 @@ def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
     _send_fd(ctl, tun)
     os.close(tun)
 
-    # Wait for instruction from parent: 'S' (server), 'C' (client), or 'E' (exit)
+    # Wait for instruction from parent: 'S' (server), 'C' (client),
+    # 'X' (exec argv), or anything else (exit).
     cmd = _recv_exact(ctl, 1)
     if cmd == b'S':
         # Run Server socket on ip:port
@@ -155,6 +158,16 @@ def _run(name: str, ip: str, mac: str, peer_ip: str, peer_mac: str,
                     break
                 data.sendall(d)
         cli.close()
+
+    elif cmd == b'X':
+        # Exec mode: 4-byte little-endian length, then a NUL-joined
+        # argv.  Replace this process image; the binary's exit status
+        # becomes the child's.  Any inherited fds (the data channel,
+        # stderr pipe) survive the exec and are ignored.
+        (blob_len,) = struct.unpack('<I', _recv_exact(ctl, 4))
+        blob = _recv_exact(ctl, blob_len)
+        argv = [a.decode() for a in blob.split(b'\0') if a]
+        os.execv(argv[0], argv)
 
 
 def main(argv: List[str]) -> None:

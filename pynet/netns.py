@@ -6,7 +6,7 @@ import socket
 import struct
 import subprocess
 import sys
-from typing import Tuple
+from typing import Sequence, Tuple
 
 from .errors import StateError
 
@@ -73,6 +73,25 @@ def terminate_child(proc: subprocess.Popen) -> None:
             proc.stderr.close()
         except Exception:
             pass
+
+
+def child_exec(ctl: socket.socket, argv: Sequence[str]) -> None:
+    """
+    Tell a spawned child to replace its process image with ``argv``.
+
+    The child interprets this after handing over the TAP fd: protocol
+    byte ``X``, a 4-byte little-endian length, then a NUL-joined argv
+    (see :mod:`pynet._endpoint_child`).  Use it to run an external
+    binary inside the namespace -- the child's exit status then becomes
+    that binary's.
+    """
+    if not argv:
+        raise ValueError("argv must not be empty")
+    for arg in argv:
+        if "\0" in arg:
+            raise ValueError("argv elements must not contain NUL")
+    blob = b"\0".join(arg.encode() for arg in argv)
+    ctl.sendall(b"X" + struct.pack("<I", len(blob)) + blob)
 
 
 _Endpoint = Tuple[subprocess.Popen, socket.socket, socket.socket, int]

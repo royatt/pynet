@@ -8,10 +8,12 @@ fds handed over from the namespace children:
         MockAP  <== air socketpair (WPA2-PSK) ==>  MockSTA (bridged)
         MockSTA.uplink <--tap fd-- netns B (10.0.0.2, srvtap)
 
-iperf3 runs *inside* each namespace (tests/iperf_child.py execs it
-after the TAP fd handoff), so every byte crosses the full stack:
-kernel TCP -> TAP -> CCMP encrypt -> 802.11 -> CCMP decrypt -> TAP ->
-kernel TCP, both directions.
+Each namespace is set up by the stock endpoint child
+(pynet._endpoint_child); once the air link is secured, the test sends
+it an exec command (netns.child_exec) and iperf3 runs *inside* each
+namespace, so every byte crosses the full stack: kernel TCP -> TAP ->
+CCMP encrypt -> 802.11 -> CCMP decrypt -> TAP -> kernel TCP, both
+directions.
 
 Skipped unless user+net namespaces, /dev/net/tun, iproute2 and an
 iperf3 binary ($PYNET_IPERF3, PATH, or the vendored static build at
@@ -26,8 +28,8 @@ import time
 
 import pytest
 
-import pynet.netns as netns
 from pynet.netns import (
+    child_exec,
     child_stderr_tail,
     spawn_rootless_endpoint,
     terminate_child,
@@ -39,7 +41,7 @@ from pynet.wifi.uplink import Uplink
 CLI_TAP = "clitap"
 CLI_IP = "10.0.0.1"
 CLI_MAC = "02:00:00:00:00:0a"
-SRV_TAP = "srvtap"  # srv* name => iperf3 server role in the child script
+SRV_TAP = "srvtap"
 SRV_IP = "10.0.0.2"
 SRV_MAC = "02:00:00:00:00:0b"
 # The STA's 802.11 address is TAP-B's MAC: the AP's unicast
@@ -49,7 +51,6 @@ STA_ADDR = bytes.fromhex(SRV_MAC.replace(":", ""))
 AP_BSSID = bytes.fromhex("0200000000aa")
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_CHILD_SCRIPT = os.path.join(_HERE, "iperf_child.py")
 _VENDORED_IPERF3 = os.path.join(_HERE, "data", "iperf3")
 
 
@@ -88,7 +89,7 @@ def _wait_for(pred, timeout=5.0):
     return False
 
 
-def test_iperf3_over_mock_wifi_between_netns(monkeypatch):
+def test_iperf3_over_mock_wifi_between_netns():
     if not _userns_available():
         pytest.skip("unprivileged user+net namespaces unavailable")
     if not os.path.exists("/dev/net/tun"):
@@ -99,9 +100,6 @@ def test_iperf3_over_mock_wifi_between_netns(monkeypatch):
     if iperf3 is None:
         pytest.skip("no iperf3 binary (set PYNET_IPERF3 or vendor "
                     "tests/data/iperf3)")
-
-    monkeypatch.setenv("PYNET_IPERF3", iperf3)
-    monkeypatch.setattr(netns, "_CHILD_SCRIPT", _CHILD_SCRIPT)
 
     children, sockets = [], []
     ap = sta = None
@@ -126,9 +124,9 @@ def test_iperf3_over_mock_wifi_between_netns(monkeypatch):
             lambda: (ap.session_info(sta.addr) or {}).get("secured")), \
             f"AP never secured the session: {ap.error}"
 
-        # Go: both children exec iperf3 inside their namespaces.
-        cli_ctl.sendall(b"I")
-        srv_ctl.sendall(b"I")
+        # Go: replace each child with iperf3 inside its namespace.
+        child_exec(cli_ctl, [iperf3, "-c", SRV_IP, "-t", "3"])
+        child_exec(srv_ctl, [iperf3, "-s", "--one-off"])
 
         try:
             rc_cli = cli_proc.wait(timeout=60)

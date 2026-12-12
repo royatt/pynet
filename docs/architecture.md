@@ -48,7 +48,7 @@ Corollaries that show up everywhere:
 | `firewall_client.py` | `FirewallClient` — minimal UNIX-socket client, 1-byte verdict + echo framing (STREAM and DGRAM). |
 | `mock_firewall.py` | `MockFirewall` — conntrack mock for `/tmp/firewall`-style sockets. |
 | `netns.py` | `spawn_rootless_endpoint()` — unprivileged child with its own user/net namespace, TAP, static ARP; control/data socketpairs inherited via `pass_fds`. |
-| `_endpoint_child.py` | The child script: namespace setup + endpoint sockets. |
+| `_endpoint_child.py` | The child script: namespace setup, then endpoint sockets or exec mode (`X`) for an arbitrary command. |
 | `bridge.py` | `FirewallBridge` + `BridgeStats` — the bridge loop (§3). |
 | `cli.py` | `pynet` entry point: `version`, `selftest`, `bench`. |
 
