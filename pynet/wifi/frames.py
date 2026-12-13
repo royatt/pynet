@@ -51,7 +51,7 @@ STYPE_DEAUTH = 0x00C0
 STYPE_ACTION = 0x00D0
 
 STYPE_DATA = 0x0000
-STYPE_QOS_DATA = 0x0080
+STYPE_QOS_DATA = 0x0080  # data subtype 8 (QoS Data), in the 0x00f0 field
 
 # Derived helpers (mirroring ieee80211_is_* in the Linux kernel).
 MGMT_FCS = (FTYPE_MGMT, 0x00F0)
@@ -62,6 +62,8 @@ def is_mgmt(frame_control: int) -> bool:
 
 
 def is_data_qos(frame_control: int) -> bool:
+    # QoS data is the only data subtype with FC bit 7 (0x0080) set, so
+    # masking type|bit7 is enough (mirrors the kernel's ieee80211_is_data_qos).
     return (frame_control & 0x008C) == 0x0088
 
 
@@ -141,6 +143,40 @@ WPA_KEY_INFO_ENCR_KEY_DATA = 0x1000  # bit 12
 # LLC/SNAP prefix that precedes EAPOL payloads in 802.11 data frames
 # (LLC: AA AA 03; SNAP: OUI 00-00-00 + EAPOL ethertype 88-8E)
 LLC_SNAP_EAPOL = bytes.fromhex("aaaa03000000888e")
+
+# LLC/SNAP header (IEEE 802.2 / RFC 1042) that every Ethernet payload must
+# carry inside an infrastructure-BSS 802.11 data frame: DSAP/SSAP/SAP (AA AA
+# 03) + SNAP OUI (00-00-00); the two bytes that follow are the EtherType.
+# The MAC addresses do NOT travel in the payload -- they live in the 802.11
+# header (ToDS: DA=A3, SA=A2; FromDS: DA=A1, SA=A3), and a receiver that
+# finds no SNAP header cannot derive the EtherType and drops the frame
+# (Linux: ieee80211_get_8023_tunnel_proto).
+LLC_SNAP_PREFIX = bytes.fromhex("aaaa03000000")
+
+
+def llc_snap_wrap(eth: bytes) -> bytes:
+    """Prepend the LLC/SNAP header an 802.11 data frame requires.
+
+    ``eth`` is a full Ethernet frame (at least 14 bytes); the SNAP header
+    carries its EtherType (``eth[12:14]``) followed by the frame body
+    (``eth[14:]``).
+    """
+    if len(eth) < 14:
+        raise FrameError("Ethernet frame too short")
+    return LLC_SNAP_PREFIX + eth[12:14] + eth[14:]
+
+
+def llc_snap_unwrap(payload: bytes, da: bytes, sa: bytes) -> bytes:
+    """Rebuild the Ethernet frame from an SNAP-encapsulated payload.
+
+    The air payload is ``LLC_SNAP_PREFIX + EtherType + body``; the MAC
+    addresses come from the 802.11 header (``da``/``sa``).  Lenient, like
+    the Linux kernel: a payload without the SNAP prefix is a bare Ethernet
+    frame and is returned unchanged.
+    """
+    if len(payload) >= 8 and payload[:6] == LLC_SNAP_PREFIX:
+        return da + sa + payload[6:]
+    return payload
 
 # Minimum sizes (802.11 header alone is 24..36 bytes depending on addressing)
 MIN_80211_FRAME_LEN = 24
@@ -342,7 +378,7 @@ def build_beacon(ap_addr: bytes, ssid: bytes, timestamp: int = 0,
 
 def parse_beacon(body: bytes) -> Dict:
     ts, beacon_int, cap = struct.unpack_from("<QHH", body, 0)
-    ies = parse_ies(body[8:])
+    ies = parse_ies(body[12:])  # timestamp(8) + beacon_int(2) + cap(2)
     out: Dict = {"timestamp": ts, "beacon_interval": beacon_int,
                  "capability": cap, "ies": ies}
     ssid = find_ie(ies, EID_SSID)

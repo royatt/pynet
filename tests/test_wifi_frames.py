@@ -3,12 +3,14 @@ import struct
 
 import pytest
 
+from pynet.errors import FrameError
 from pynet.wifi.frames import (
     EID_ERP_INFO,
     EID_RSN,
     EID_SSID,
     EID_SUPP_RATES,
     LLC_SNAP_EAPOL,
+    LLC_SNAP_PREFIX,
     MAX_AIR_FRAME_LEN,
     STYPE_QOS_DATA,
     AirDecoder,
@@ -29,6 +31,9 @@ from pynet.wifi.frames import (
     build_reassociation_request,
     eapol_data_frame,
     find_ie,
+    is_data_qos,
+    llc_snap_unwrap,
+    llc_snap_wrap,
     pack_air_frame,
     parse_association_request,
     parse_authentication,
@@ -131,6 +136,22 @@ def test_build_data_frame_fc_bits():
     fc = struct.unpack_from("<H", build_data_frame(STA, AP, AP, b"x",
                                                    qos_ctl=1))[0]
     assert fc & 0x0080
+
+
+def test_qos_data_subtype_matches_kernel_encoding():
+    # Per 802.11 (and the kernel's ieee80211.h): QoS Data is subtype 8
+    # (FC bit 7 set, 0x0080) while the plain Null function is subtype 4
+    # (0x0040).  is_data_qos() must only accept the former.
+    tx = build_data_frame(STA, AP, AP, b"x", qos_ctl=0)
+    fc = struct.unpack_from("<H", tx, 0)[0]
+    assert fc & 0x00F0 == STYPE_QOS_DATA == 0x0080
+    assert is_data_qos(fc)
+    # Real-world kernel frames: ToDS/protected QoS data (0x4188) and its
+    # FromDS sibling (0x4288) are QoS data ...
+    assert is_data_qos(0x4188) and is_data_qos(0x4288)
+    # ... plain data (0x4208) and the Null function (0x0248 / 0x4148) are not.
+    assert not is_data_qos(0x4208)
+    assert not is_data_qos(0x0248) and not is_data_qos(0x4148)
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +338,22 @@ def test_llc_snap_wrap_unwrap():
     assert wrapped[:8] == LLC_SNAP_EAPOL
     assert unwrap_eapol_80211(wrapped) == eapol
     assert unwrap_eapol_80211(b"not-eapol-payload") is None
+
+
+def test_llc_snap_data_wrap_unwrap():
+    eth = STA + AP + b"\x08\x00" + b"payload"
+    wrapped = llc_snap_wrap(eth)
+    assert wrapped == b"\xaa\xaa\x03\x00\x00\x00\x08\x00" + b"payload"
+    assert llc_snap_unwrap(wrapped, STA, AP) == eth
+    # Lenient like the kernel: raw Ethernet without SNAP passes through.
+    assert llc_snap_unwrap(eth, STA, AP) == eth
+    # The generic SNAP prefix is the EAPOL one minus the EtherType.
+    assert LLC_SNAP_EAPOL[:6] == LLC_SNAP_PREFIX
+
+
+def test_llc_snap_wrap_rejects_short_frame():
+    with pytest.raises(FrameError):
+        llc_snap_wrap(b"too-short")
 
 
 def test_eapol_data_frame_addr_order_to_sta():
