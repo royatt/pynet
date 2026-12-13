@@ -57,6 +57,8 @@ from .frames import (
     build_deauth,
     eapol_data_frame,
     is_mgmt,
+    llc_snap_unwrap,
+    llc_snap_wrap,
     parse_authentication,
     parse_beacon,
     parse_deauth,
@@ -322,8 +324,10 @@ class MockSTA:
         assert self._link is not None and self.ap_addr
         if len(eth) < 14:
             raise FrameError("Ethernet frame too short")
-        # ToDS infrastructure addressing: A1=BSSID, A2=SA, A3=DA.
-        plain = build_data_frame(self.ap_addr, self.addr, eth[0:6], eth,
+        # ToDS infrastructure addressing: A1=BSSID, A2=SA, A3=DA; the
+        # Ethernet payload rides inside an LLC/SNAP header (RFC 1042).
+        plain = build_data_frame(self.ap_addr, self.addr, eth[0:6],
+                                 llc_snap_wrap(eth),
                                  seq=self._next_seq(), to_ds=True,
                                  qos_ctl=0)
         if not self._open_mode:
@@ -503,11 +507,13 @@ class MockSTA:
             if fc & FCTL_PROTECTED:
                 self.data_dropped += 1  # open BSS carries plain frames only
                 return
+            # FromDS: DA=A1, SA=A3.
+            eth = llc_snap_unwrap(body, hdr.addr1, hdr.addr3)
             with self._lock:
-                self._data_queue.append(body)
+                self._data_queue.append(eth)
             self.data_frames += 1
             self._data_event.set()
-            self.hooks.fire("data", body)
+            self.hooks.fire("data", eth)
             return
         if not (fc & FCTL_PROTECTED) or self.state != _STATE_SECURED:
             self.data_dropped += 1
@@ -530,7 +536,7 @@ class MockSTA:
         except ValueError:
             self.data_decrypt_failures += 1
             return
-        eth = plain[hdr.body_offset:]
+        eth = llc_snap_unwrap(plain[hdr.body_offset:], hdr.addr1, hdr.addr3)
         with self._lock:
             self._data_queue.append(eth)
         self.data_frames += 1

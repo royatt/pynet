@@ -14,8 +14,8 @@ import pytest
 
 from pynet.wifi.ap import MockAP
 from pynet.wifi.client import MockSTA
-from pynet.wifi.crypto import ccmp_encrypt
-from pynet.wifi.frames import build_data_frame
+from pynet.wifi.crypto import ccmp_decrypt, ccmp_encrypt, ccmp_header_to_pn
+from pynet.wifi.frames import Dot11Header, build_data_frame, llc_snap_unwrap
 from pynet.wifi.role import ReplayWindow
 from pynet.wifi.uplink import Uplink
 
@@ -192,6 +192,54 @@ def test_sta_to_uplink_single_frame():
         assert _read_uplink(up) == eth
         assert ap.data_frames == 1 and ap.air_to_uplink == 1
         assert sta.data_decrypt_failures == 0 and ap.data_replay_failures == 0
+    finally:
+        up.close()
+        sta.stop()
+        ap.stop()
+
+
+def test_send_ethernet_llc_snap_on_air():
+    # 802.11 data frames must carry the Ethernet payload inside an
+    # LLC/SNAP (RFC 1042) header; without it a real kernel cannot derive
+    # the EtherType and silently drops the frame after decryption.
+    ap, sta, up = _connected_pair()
+    try:
+        captured = _capture_tx(sta)
+        eth = _eth()
+        sta.send_ethernet(eth)
+        assert len(captured) == 1
+        frame = captured[0]
+        hdr = Dot11Header.parse(frame)
+        body = frame[hdr.body_offset:]
+        pn = ccmp_header_to_pn(body[:8])
+        plain = ccmp_decrypt(sta.tk, frame, pn, ta=sta.addr)
+        payload = plain[hdr.body_offset:]
+        assert payload[:8] == b"\xaa\xaa\x03\x00\x00\x00" + eth[12:14]
+        # ToDS: DA=A3, SA=A2 -- unwrap reconstructs the Ethernet header.
+        assert llc_snap_unwrap(payload, eth[0:6], eth[6:12]) == eth
+        # The AP strips the SNAP header before forwarding uplink.
+        assert _read_uplink(up) == eth
+    finally:
+        up.close()
+        sta.stop()
+        ap.stop()
+
+
+def test_sta_rx_strips_llc_snap():
+    # The inverse direction: an SNAP-wrapped frame from the AP yields the
+    # bare Ethernet frame on poll_data().  FromDS addressing: DA=A1, SA=A3,
+    # TA=A2=BSSID; unicast to the STA itself rides on the TK.
+    ap, sta, up = _connected_pair()
+    try:
+        eth = _eth(dst=sta.addr, src=STA2_ADDR)
+        plain = build_data_frame(
+            eth[0:6], sta.ap_addr, eth[6:12],
+            b"\xaa\xaa\x03\x00\x00\x00" + eth[12:14] + eth[14:],
+            seq=9, from_ds=True, qos_ctl=0)
+        frame = ccmp_encrypt(sta.tk, plain, (1).to_bytes(6, "big"),
+                             sta.ap_addr)
+        ap._fixed_link.send(frame)  # inject into the STA's receive direction
+        assert _recv_data(sta) == [eth]
     finally:
         up.close()
         sta.stop()

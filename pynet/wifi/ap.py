@@ -66,6 +66,8 @@ from .frames import (
     eapol_data_frame,
     find_ie,
     is_mgmt,
+    llc_snap_unwrap,
+    llc_snap_wrap,
     parse_association_request,
     parse_authentication,
     parse_deauth,
@@ -504,7 +506,8 @@ class MockAP:
                 self.data_dropped += 1  # open BSS carries plain frames only
                 return
             self.data_frames += 1
-            self._forward_to_uplink(body)
+            # ToDS: DA=A3, SA=A2.
+            self._forward_to_uplink(llc_snap_unwrap(body, hdr.addr3, hdr.addr2))
             return
         if not (fc & FCTL_PROTECTED) or not session.secured or not session.tk:
             self.data_dropped += 1
@@ -521,7 +524,8 @@ class MockAP:
             self.data_decrypt_failures += 1
             return
         self.data_frames += 1
-        self._forward_to_uplink(plain[hdr.body_offset:])
+        self._forward_to_uplink(
+            llc_snap_unwrap(plain[hdr.body_offset:], hdr.addr3, hdr.addr2))
 
     def _forward_to_uplink(self, eth: bytes) -> None:
         if self._uplink is None:
@@ -601,7 +605,7 @@ class MockAP:
 
     def _send_data(self, link: AirSocket, dst: bytes, src: bytes,
                    eth: bytes, key: Optional[bytes], pn: Optional[bytes]) -> None:
-        plain = build_data_frame(dst, self.bssid, src, eth,
+        plain = build_data_frame(dst, self.bssid, src, llc_snap_wrap(eth),
                                  seq=self._next_seq(), from_ds=True,
                                  qos_ctl=0)
         if key is not None and pn is not None:
