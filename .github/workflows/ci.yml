@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      # Frozen lockfile: the exact dependency set of the local dev venv.
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      # The environment-heavy e2e suites (QEMU/OpenWrt, netns iperf3) skip
+      # themselves on runners lacking their prerequisites (KVM, base image,
+      # userns, ...), so the plain run below is safe everywhere.
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Type-check (mypy)
+        run: uv run mypy pynet
+
+      - name: Test suite
+        run: uv run pytest -q -m "not bench"
