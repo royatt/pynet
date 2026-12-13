@@ -9,6 +9,36 @@ No release was tagged before 0.2.0; the pre-release development history
 (2026-10-22 .. 2026-12-11) is summarized under [Unreleased-era
 development](#pre-release-development-2026-10-22--2026-12-11).
 
+## [0.3.3] - 2026-12-13
+
+### Fixed
+
+- **sha1_prf**: the WPA/WPA2 KDF implemented TLS P_hash (RFC 2246)
+  instead of the IEEE 802.11i PRF-X -- `HMAC(key, label || 0x00 ||
+  data || counter)`, counter-indexed and unchained.  Every real AP
+  rejected the derived keystreams, so no WPA2 session ever
+  completed; proven fixed against hostapd in a QEMU guest.
+- **LLC/SNAP data framing**: 802.11 data frames now carry the
+  Ethernet payload inside an RFC 1042 SNAP header (wrap on TX,
+  lenient unwrap on RX, addresses rebuilt from the 802.11
+  addressing); real kernels drop frames without the SNAP header.
+- **parse_beacon** parsed its IEs from `body[8:]` instead of
+  `body[12:]`, misreading beacon interval and capability as the
+  first two IEs.
+- **STA handshake**: open-system auth now uses transaction 1; the
+  RSN check reads the beacon (hostapd omits the RSN IE from plain
+  association responses); an M1 retransmit in the M3 state resends
+  M2 instead of being misread as M3 and tearing down the session.
+
+### Added
+
+- **Packaged QEMU/OpenWrt e2e tests**
+  (`tests/test_qemu_openwrt_wifi.py`): full WPA2 4-way handshake
+  plus an encrypted ARP/ICMP data path against real hostapd in an
+  OpenWrt guest under KVM, with a guest-side wmediumd ferry
+  (`tests/data/qemu_ferry.py`); skips cleanly without qemu,
+  `/dev/kvm` or a base image.
+
 ## [0.3.2] - 2026-12-13
 
 ### Added
