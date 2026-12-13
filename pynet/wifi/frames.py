@@ -113,7 +113,11 @@ KEYDATA_KEY_ID = bytes.fromhex("000fac0a")
 # EAPOL (IEEE 802.1X / hostap eapol_common.h)
 # ---------------------------------------------------------------------------
 
-EAPOL_VERSION = 2
+# The EAPOL version octet on the wire is fixed at 1 by IEEE 802.1X: real
+# clients (hostap/wpa) always send 1, and hostap only rejects < 1.  The key
+# descriptor version carried in key_info's low bits is a separate field —
+# RSN uses WPA_KEY_INFO_TYPE_HMAC_SHA1_AES (2).
+EAPOL_VERSION = 1
 EAPOL_TYPE_EAP_PACKET = 0
 EAPOL_TYPE_START = 1
 EAPOL_TYPE_LOGOFF = 2

@@ -329,7 +329,7 @@ def test_eapol_key_frame_assembly():
     frame = build_eapol_key_frame(2, 0x008A, 16, b"\x00" * 8, b"\x11" * 32,
                                   key_data=b"abc")
     assert len(frame) == 4 + 95 + 3
-    assert parse_eapol_header(frame) == (2, 3, 98)
+    assert parse_eapol_header(frame) == (1, 3, 98)
 
 
 def test_llc_snap_wrap_unwrap():

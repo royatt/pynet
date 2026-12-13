@@ -400,13 +400,15 @@ class MockAP:
             return
         self._next_beacon = now + self.config.beacon_interval
         with self._lock:
-            targets = list(self._links.items())
-        for link, session in targets:
-            if session.associated:
-                continue
-            dest = session.sta_addr if session.sta_addr else BROADCAST_ADDR
+            links = list(self._links)
+        for link in links:
+            # Beacons never stop, associated or not: a real AP keeps
+            # beaconing, and stations (wpa_supplicant among them) tear
+            # the link down on beacon loss.  802.11 beacons are always
+            # broadcast -- a unicast DA is non-standard and real stacks
+            # (mac80211 included) do not reliably process them.
             try:
-                frame = self._beacon_frame(dest)
+                frame = self._beacon_frame(BROADCAST_ADDR)
                 link.send(frame)
                 self.beacons_sent += 1
                 self.hooks.fire("send", frame)
@@ -628,14 +630,18 @@ class MockAP:
         self.auth_frames += 1
         parsed = parse_authentication(body)
         alg = parsed["auth_alg"]
+        # The reply carries the next transaction sequence number, not an
+        # echo of the request's: real clients (mac80211 rx_auth) require
+        # the auth response at request_seq + 1 and drop anything else.
+        resp_txn = (parsed["transaction"] + 1) & 0xFFFF
         if alg not in (0, 3):  # open system / legacy shared key only
             self._send_mgmt(link, session, STYPE_AUTH,
-                            build_authentication(alg, parsed["transaction"],
+                            build_authentication(alg, resp_txn,
                                                  _STATUS_REJECT))
             return
         session.authenticated = True
         self._send_mgmt(link, session, STYPE_AUTH,
-                        build_authentication(alg, parsed["transaction"],
+                        build_authentication(alg, resp_txn,
                                              _STATUS_SUCCESS))
 
     def _handle_probe(self, link: AirSocket, session: StaSession,
@@ -731,7 +737,8 @@ class MockAP:
                       eapol: bytes) -> None:
         self.eapol_frames += 1
         version, pkt_type, _ = parse_eapol_header(eapol)
-        if version != 2 or pkt_type != EAPOL_TYPE_KEY:
+        # hostap accepts any EAPOL version >= 1; real clients send 1.
+        if version < 1 or pkt_type != EAPOL_TYPE_KEY:
             self.unexpected_eapol += 1
             return
         kb = parse_key_body(eapol[4:])

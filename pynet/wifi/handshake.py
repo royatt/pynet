@@ -32,7 +32,6 @@ from ..errors import HandshakeError
 from .crypto import aes_key_wrap, eapol_key_mic
 from .frames import (
     EAPOL_KEY_TYPE_RSN,
-    EAPOL_VERSION,
     EID_VENDOR_SPECIFIC,
     KEYDATA_KEY_ID,
     WPA_KEY_INFO_ACK,
@@ -41,6 +40,7 @@ from .frames import (
     WPA_KEY_INFO_KEY_TYPE,
     WPA_KEY_INFO_MIC,
     WPA_KEY_INFO_SECURE,
+    WPA_KEY_INFO_TYPE_HMAC_SHA1_AES,
     build_eapol_key_frame,
     build_ie,
 )
@@ -71,7 +71,7 @@ def build_m1(anonce: bytes, replay_counter: bytes,
              key_info: Optional[int] = None,
              key_length: int = 16,
              kde: bytes = b"",
-             version: int = EAPOL_VERSION) -> bytes:
+             version: int = WPA_KEY_INFO_TYPE_HMAC_SHA1_AES) -> bytes:
     """EAPOL-Key message 1/4 (AP -> STA).
 
     ``kde`` is empty for WPA2-PSK infrastructure networks; a PMKID KDE
@@ -84,12 +84,13 @@ def build_m1(anonce: bytes, replay_counter: bytes,
         key_info = _M1_FLAGS | version
     return build_eapol_key_frame(
         EAPOL_KEY_TYPE_RSN, key_info, key_length, replay_counter, anonce,
-        key_data=kde, version=version)
+        key_data=kde)
 
 
 def build_m2(kck: Optional[bytes], snonce: bytes, replay_counter: bytes,
              rsn_ie: bytes, key_info: Optional[int] = None,
-             key_length: int = 0, version: int = EAPOL_VERSION) -> bytes:
+             key_length: int = 0,
+             version: int = WPA_KEY_INFO_TYPE_HMAC_SHA1_AES) -> bytes:
     """EAPOL-Key message 2/4 (STA -> AP).
 
     The RSN IE is copied verbatim into the key data (hostap's non-testing
@@ -103,7 +104,7 @@ def build_m2(kck: Optional[bytes], snonce: bytes, replay_counter: bytes,
         key_info = _M2_FLAGS | version
     frame = build_eapol_key_frame(
         EAPOL_KEY_TYPE_RSN, key_info, key_length, replay_counter, snonce,
-        key_data=rsn_ie, version=version)
+        key_data=rsn_ie)
     return _finish(bytearray(frame), kck)
 
 
@@ -111,7 +112,8 @@ def build_m3(kck: Optional[bytes], kek: bytes, anonce: bytes,
              replay_counter: bytes, rsn_ie: bytes, gtk: bytes,
              key_info: Optional[int] = None, key_length: int = 16,
              key_index: int = 0, rsc: Optional[bytes] = None,
-             ext_key_id: bool = False, version: int = EAPOL_VERSION) -> bytes:
+             ext_key_id: bool = False,
+             version: int = WPA_KEY_INFO_TYPE_HMAC_SHA1_AES) -> bytes:
     """EAPOL-Key message 3/4 (AP -> STA), with the group key.
 
     Key data composition follows hostap ``PTKINITNEGOTIATING``:
@@ -140,14 +142,13 @@ def build_m3(kck: Optional[bytes], kek: bytes, anonce: bytes,
 
     frame = build_eapol_key_frame(
         EAPOL_KEY_TYPE_RSN, key_info, key_length, replay_counter, anonce,
-        key_rsc=rsc if rsc is not None else b"", key_data=key_data,
-        version=version)
+        key_rsc=rsc if rsc is not None else b"", key_data=key_data)
     return _finish(bytearray(frame), kck)
 
 
 def build_m4(kck: Optional[bytes], replay_counter: bytes,
              key_info: Optional[int] = None, key_length: int = 0,
-             version: int = EAPOL_VERSION) -> bytes:
+             version: int = WPA_KEY_INFO_TYPE_HMAC_SHA1_AES) -> bytes:
     """EAPOL-Key message 4/4 (STA -> AP).
 
     RSN key data is empty for PSK; the nonce field stays zeroed and the
@@ -157,7 +158,7 @@ def build_m4(kck: Optional[bytes], replay_counter: bytes,
         key_info = _M4_FLAGS | version
     frame = build_eapol_key_frame(
         EAPOL_KEY_TYPE_RSN, key_info, key_length, replay_counter,
-        b"\x00" * 32, key_data=b"", version=version)
+        b"\x00" * 32, key_data=b"")
     return _finish(bytearray(frame), kck)
 
 

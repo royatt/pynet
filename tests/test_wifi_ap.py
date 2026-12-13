@@ -199,10 +199,11 @@ def test_beacon_advertises_ssid_and_rsn():
         parsed = parse_rsn_ie(rsn)
         assert parsed["pairwise"] == [bytes.fromhex("000fac04")]  # CCMP
         assert parsed["akms"] == [bytes.fromhex("000fac02")]     # PSK
-        # Beacons stop once the station associates.
+        # Beacons continue after association, like a real AP: a station
+        # must not see beacon loss while associated.
         assert sta.wait_handshake(5.0)
         count = ap.beacons_sent
-        assert not _wait_for(lambda: ap.beacons_sent > count, 0.15)
+        assert _wait_for(lambda: ap.beacons_sent > count, 1.0)
     finally:
         ap.stop()
         sta.stop()

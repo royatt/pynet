@@ -618,7 +618,8 @@ class MockSTA:
 
     def _handle_eapol(self, eapol: bytes) -> None:
         version, pkt_type, _ = parse_eapol_header(eapol)
-        if version != 2 or pkt_type != EAPOL_TYPE_KEY:
+        # hostap accepts any EAPOL version >= 1; real APs send 1.
+        if version < 1 or pkt_type != EAPOL_TYPE_KEY:
             return
         kb = parse_key_body(eapol[4:])
         if self.state == _STATE_M1:

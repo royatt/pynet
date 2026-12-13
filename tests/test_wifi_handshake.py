@@ -69,10 +69,10 @@ def kl(frame: bytes) -> int:
 def test_m1_golden_layout():
     m1 = handshake.build_m1(ANONCE, REPLAY1)
     assert len(m1) == 99
-    # EAPOL header: version 2, type 3 (Key), body length 95 (BE16)
-    assert m1[:4] == bytes.fromhex("0203005f")
+    # EAPOL header: wire version 1, type 3 (Key), body length 95 (BE16)
+    assert m1[:4] == bytes.fromhex("0103005f")
     assert m1[_OFF_TYPE] == EAPOL_KEY_TYPE_RSN
-    assert ki(m1) == 0x008A          # ACK | KEY_TYPE | ver2
+    assert ki(m1) == 0x008A          # ACK | KEY_TYPE | RSN descriptor v2
     assert kl(m1) == 16
     assert m1[_OFF_REPLAY:_OFF_REPLAY + 8] == REPLAY1
     assert m1[_OFF_NONCE:_OFF_NONCE + 32] == ANONCE
