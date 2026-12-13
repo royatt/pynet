@@ -5,17 +5,23 @@ byte offset; MIC semantics are then verified against an independent
 stdlib :mod:`hmac` reference over the frame with the MIC field zeroed.
 """
 import hmac
+import socket
 
 import pytest
 
 from pynet.wifi import crypto, handshake, keys
+from pynet.wifi.client import _STATE_M3, _STATE_SECURED, MockSTA
 from pynet.wifi.frames import (
     EAPOL_KEY_TYPE_RSN,
     KEYDATA_KEY_ID,
     build_ie,
+    unwrap_eapol_80211,
 )
+from pynet.wifi.role import AirSocket
 
 AA = bytes.fromhex("0200000000aa")
+STA_ADDR = bytes.fromhex("0200000000bb")
+PMK = bytes(range(32))
 ANONCE = b"\xaa" * 32
 SNONCE = b"\xbb" * 32
 REPLAY1 = b"\x00" * 7 + b"\x01"
@@ -213,3 +219,50 @@ def test_m1_kde_param():
     m1 = handshake.build_m1(ANONCE, REPLAY1, kde=kde)
     assert m1[_OFF_KEY_DATA:] == kde
     assert len(m1) == 99 + len(kde)
+
+
+# ---------------------------------------------------------------------------
+# Client state machine: descriptor gating of EAPOL-Key frames
+# ---------------------------------------------------------------------------
+
+def _eapol_from_sent(frame: bytes) -> bytes:
+    """Pull the EAPOL body back out of a captured 802.11 data frame."""
+    eapol = unwrap_eapol_80211(frame[24:])  # plain data-frame header
+    assert eapol is not None
+    return eapol
+
+
+def test_m1_retransmit_in_m3_state_resends_m2():
+    # An M1 retransmit (the AP never saw our M2) must not be misread as M3:
+    # the STA stays in the M3 state, records no error, and resends M2
+    # echoing the retransmit's replay counter.  A genuine M3 (carrying
+    # MIC|INSTALL|SECURE) then still completes the handshake.
+    a, b = socket.socketpair()
+    sta = MockSTA(sock=b, addr=STA_ADDR)
+    sta._link = AirSocket(b)
+    sta.ap_addr = AA
+    sta.pmk = PMK
+    sta.kck, sta.kek = KCK, KEK
+    sta.snonce = SNONCE
+    sta.state = _STATE_M3
+    sent = []
+    sta.hooks.add("send", sent.append)
+    try:
+        sta._handle_eapol(handshake.build_m1(ANONCE, REPLAY1))
+        assert sta.state == _STATE_M3   # not torn down, not completed
+        assert sta.error is None        # not misread as a bad-M3
+        assert len(sent) == 1           # exactly one frame out: the M2
+        m2 = _eapol_from_sent(sent[0])
+        assert ki(m2) == 0x010A         # KEY_TYPE | MIC | ver2
+        assert m2[_OFF_REPLAY:_OFF_REPLAY + 8] == REPLAY1  # echoes M1
+
+        sta._handle_eapol(
+            handshake.build_m3(KCK, KEK, ANONCE, REPLAY2, RSN_IE, GTK))
+        assert sta.state == _STATE_SECURED
+        assert sta.gtk == GTK
+        assert len(sent) == 2
+        m4 = _eapol_from_sent(sent[1])
+        assert m4[_OFF_REPLAY:_OFF_REPLAY + 8] == REPLAY2  # echoes M3
+    finally:
+        sta.stop()
+        a.close()

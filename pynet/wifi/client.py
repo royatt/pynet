@@ -50,6 +50,10 @@ from .frames import (
     STYPE_DEAUTH,
     STYPE_DISASSOC,
     STYPE_PROBE_RESP,
+    WPA_KEY_INFO_INSTALL,
+    WPA_KEY_INFO_KEY_TYPE,
+    WPA_KEY_INFO_MIC,
+    WPA_KEY_INFO_SECURE,
     Dot11Header,
     build_association_request,
     build_authentication,
@@ -387,10 +391,11 @@ class MockSTA:
                         self._pump_data_to_uplink()
                 if not auth_sent:
                     if self._beacon_event.is_set():
-                        # Passive scan done: open-system auth (transaction 0).
+                        # Passive scan done: open-system auth (transaction 1
+                        # per 802.11 auth sequence numbering).
                         auth_sent = True
                         self._send_mgmt(STYPE_AUTH,
-                                        build_authentication(0, 0, 0))
+                                        build_authentication(0, 1, 0))
                     elif time.monotonic() > deadline:
                         self._record_error(
                             RuntimeError("no beacon within timeout"))
@@ -587,9 +592,15 @@ class MockSTA:
             self._handshake_event.set()
             _LOG.info("associated on open BSS %s", self.ap_addr.hex(":"))
             return
-        if not any(eid == EID_RSN for eid, _payload in parse_ies(body[6:])):
+        # Real APs (hostapd) only echo the RSN IE in the association
+        # response under 802.11r/FT; a plain WPA2 BSS omits it.  The
+        # beacon is the authoritative source of BSS security, so fail
+        # fast only when the BSS is open while the STA is configured
+        # for WPA.
+        beacon_ies = (self.last_beacon or {}).get("ies", ())
+        if not any(eid == EID_RSN for eid, _payload in beacon_ies):
             self._record_error(
-                StateError("association response carried no RSN IE"))
+                StateError("BSS beacon carried no RSN IE"))
             self.state = _STATE_DOWN
             return
         self.state = _STATE_M1  # waiting for M1
@@ -613,7 +624,23 @@ class MockSTA:
         if self.state == _STATE_M1:
             self._handle_m1(eapol, kb)
         elif self.state == _STATE_M3:
-            self._handle_m3(eapol, kb)
+            # Gate on the message descriptor, not just the state: a real M3
+            # always carries MIC|INSTALL|SECURE, an M1 retransmit (the AP
+            # never saw our M2) carries none of them.  Misreading the M1 as
+            # M3 fails MIC verification and tears the session down; the
+            # correct response is to resend M2, echoing the retransmit's
+            # replay counter.
+            key_info = kb["key_info"]
+            if key_info & (WPA_KEY_INFO_MIC | WPA_KEY_INFO_INSTALL
+                           | WPA_KEY_INFO_SECURE):
+                self._handle_m3(eapol, kb)
+            elif key_info & WPA_KEY_INFO_KEY_TYPE:
+                _LOG.debug("M1 retransmit while awaiting M3; resending M2")
+                self._send_eapol(build_m2(self.kck, self.snonce,
+                                          kb["replay_counter"],
+                                          self.config.rsn_ie))
+            # Other EAPOL-Key frames (e.g. a group rekey) are not expected
+            # here in infrastructure mode; ignore.
         # M2/M4 received by a supplicant are not expected in infrastructure.
 
     def _handle_m1(self, eapol: bytes, kb: Dict[str, Any]) -> None:
