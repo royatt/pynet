@@ -13,6 +13,14 @@ from pynet import (
     PPPoEHeader,
     VlanTag,
 )
+from pynet.netns import userns_setup_available
+
+# These sessions need the rootless endpoint children (user+net namespaces,
+# TAP); skip the module whole on hosts where that setup is impossible
+# instead of failing it.
+pytestmark = pytest.mark.skipif(
+    not userns_setup_available(),
+    reason="rootless user+net namespace setup unavailable")
 
 # Generous bound for events that are guaranteed to happen (the kernel itself
 # delivers the data). Every wait below is conditioned on the data actually

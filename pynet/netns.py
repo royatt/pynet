@@ -6,7 +6,7 @@ import socket
 import struct
 import subprocess
 import sys
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 from .errors import StateError
 
@@ -17,6 +17,50 @@ _CHILD_SCRIPT = os.path.join(
 # finishes in well under a second, so this only fires on a genuinely stuck
 # setup (e.g. a hung `ip` command) instead of hanging CI forever.
 _SETUP_TIMEOUT = 15.0
+
+# Replicates the pre-TAP half of _endpoint_child._run exactly: the uid/gid
+# are read before unshare (after it they read as the overflow uid), then the
+# setgroups/uid_map/gid_map writes and the /dev/net/tun open that `ip
+# tuntap add` needs.
+_USERNS_PROBE_SCRIPT = """
+import ctypes, os, sys
+uid, gid = os.getuid(), os.getgid()
+libc = ctypes.CDLL(None)
+if libc.unshare(0x10000000 | 0x40000000) != 0:
+    sys.exit(1)
+try:
+    with open('/proc/self/setgroups', 'w') as f:
+        f.write('deny')
+    with open('/proc/self/uid_map', 'w') as f:
+        f.write('0 %d 1' % uid)
+    with open('/proc/self/gid_map', 'w') as f:
+        f.write('0 %d 1' % gid)
+    os.close(os.open('/dev/net/tun', os.O_RDWR))
+except OSError:
+    sys.exit(1)
+sys.exit(0)
+"""
+
+_userns_probe_result: Optional[bool] = None
+
+
+def userns_setup_available() -> bool:
+    """
+    True when this host can run the rootless endpoint child's setup.
+
+    A bare unshare() success is not enough: some environments (e.g.
+    GitHub's Ubuntu 24.04+ runners with the AppArmor unprivileged-userns
+    policy) let unshare(CLONE_NEWUSER) succeed but reject the subsequent
+    setgroups/uid_map/gid_map writes with EPERM. The probe exercises the
+    real sequence in a throwaway interpreter and caches the result.
+    """
+    global _userns_probe_result
+    if _userns_probe_result is None:
+        proc = subprocess.run([sys.executable, '-c', _USERNS_PROBE_SCRIPT],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        _userns_probe_result = proc.returncode == 0
+    return _userns_probe_result
 
 
 def _recv_fd(sock: socket.socket, timeout: float) -> int:

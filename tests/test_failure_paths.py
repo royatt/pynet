@@ -21,6 +21,14 @@ import pytest
 
 from pynet import FirewallBridge, HeaderPipeline, MockFirewall
 from pynet.headers import EthernetFrame
+from pynet.netns import userns_setup_available
+
+# These sessions need the rootless endpoint children (user+net namespaces,
+# TAP); skip the module whole on hosts where that setup is impossible
+# instead of failing it.
+pytestmark = pytest.mark.skipif(
+    not userns_setup_available(),
+    reason="rootless user+net namespace setup unavailable")
 
 # Generous bound for events that must happen on a healthy failure path;
 # actual failures land in ~0.2s. A regression that hangs is caught by the

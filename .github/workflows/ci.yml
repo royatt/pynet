@@ -15,7 +15,13 @@ concurrency:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    # Pinned to 22.04 on purpose: the rootless-namespace e2e suites need
+    # unprivileged user namespaces with working uid/gid map writes. Ubuntu
+    # 24.04+ (current ubuntu-latest) enables an AppArmor policy that lets
+    # unshare(CLONE_NEWUSER) succeed but rejects those writes with EPERM,
+    # which would silently skip 8 e2e tests. The suites self-skip via
+    # pynet.netns.userns_setup_available() wherever that is not possible.
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -29,9 +35,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --extra dev
 
-      # The environment-heavy e2e suites (QEMU/OpenWrt, netns iperf3) skip
-      # themselves on runners lacking their prerequisites (KVM, base image,
-      # userns, ...), so the plain run below is safe everywhere.
+      # The QEMU/OpenWrt e2e suite skips itself on runners lacking KVM and
+      # a base image; the netns-iperf3 suite skips unless userns, TAP,
+      # iproute2 and an iperf3 binary are all available (the vendored
+      # static build counts).
       - name: Lint (ruff)
         run: uv run ruff check .
 

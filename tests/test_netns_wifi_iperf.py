@@ -23,7 +23,6 @@ import os
 import shutil
 import socket
 import subprocess
-import sys
 import time
 
 import pytest
@@ -33,6 +32,7 @@ from pynet.netns import (
     child_stderr_tail,
     spawn_rootless_endpoint,
     terminate_child,
+    userns_setup_available,
 )
 from pynet.wifi.ap import MockAP
 from pynet.wifi.client import MockSTA
@@ -55,16 +55,8 @@ _VENDORED_IPERF3 = os.path.join(_HERE, "data", "iperf3")
 
 
 def _userns_available():
-    """Probe unprivileged user+net namespaces in a throwaway interpreter."""
-    code = (
-        "import ctypes, sys;"
-        "libc = ctypes.CDLL(None);"
-        "sys.exit(0 if libc.unshare(0x10000000 | 0x40000000) == 0 else 1)"
-    )
-    proc = subprocess.run([sys.executable, "-c", code],
-                          stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL)
-    return proc.returncode == 0
+    """True when the rootless endpoint child setup can run on this host."""
+    return userns_setup_available()
 
 
 def _find_iperf3():
