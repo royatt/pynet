@@ -160,16 +160,23 @@ def test_kwp_unwrap_integrity_failure():
 
 
 # ---------------------------------------------------------------------------
-# TLS-style PRF (RFC 2246 section 5)
+# IEEE 802.11i PRF-X (802.11i-2004 8.5.1.2.1)
 # ---------------------------------------------------------------------------
 
 def _reference_prf(key: bytes, label: bytes, data: bytes, n: int) -> bytes:
-    seed = label + data
-    a = hmac.new(key, seed, "sha1").digest()
+    """Independent IEEE 802.11i PRF-X reference (stdlib HMAC, counter-based).
+
+    ``R = HMAC-SHA1(key, label || 0x00 || data || counter)`` for
+    ``counter = 0, 1, 2, ...``, truncated to ``n`` octets.  Deliberately
+    written from the standard's definition so it does not merely replay
+    pynet's implementation.
+    """
+    prefix = label + b"\x00" + data
     out = b""
+    counter = 0
     while len(out) < n:
-        out += hmac.new(key, a + seed, "sha1").digest()
-        a = hmac.new(key, a, "sha1").digest()
+        out += hmac.new(key, prefix + bytes([counter]), "sha1").digest()
+        counter = (counter + 1) & 0xFF
     return out[:n]
 
 
@@ -177,6 +184,21 @@ def _reference_prf(key: bytes, label: bytes, data: bytes, n: int) -> bytes:
 def test_sha1_prf_matches_reference(n):
     assert crypto.sha1_prf(b"key", b"label", b"data", n) == \
         _reference_prf(b"key", b"label", b"data", n)
+
+
+def test_sha1_prf_first_block_pins_nul_and_zero_counter():
+    # The NUL between label and data and the starting counter of 0 are part
+    # of the definition; a TLS P_hash (chained, no NUL, no counter) fails here.
+    key, label, data = b"key", b"L", b"D"
+    first = hmac.new(key, label + b"\x00" + data + b"\x00", "sha1").digest()
+    assert crypto.sha1_prf(key, label, data, 20) == first
+
+
+def test_sha1_prf_increments_counter_between_blocks():
+    # Blocks are counter-indexed and unchained: block 2 != block 1.
+    long = crypto.sha1_prf(b"key", b"L", b"D", 40)
+    assert len(long) == 40
+    assert long[:20] != long[20:]
 
 
 def test_sha1_prf_rejects_zero_length():

@@ -182,25 +182,30 @@ def aes_key_unwrap(key_encryption_key: bytes, ciphertext: bytes) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# TLS-style PRF (RFC 2246 section 5, SHA-1 half) — used by WPA/WPA2 KDFs
+# IEEE 802.11i PRF-X (802.11i-2004 8.5.1.2.1; hostap ``sha1_prf``) — the
+# WPA/WPA2 KDF.  NOT the TLS P_hash of RFC 2246: blocks are counter-indexed
+# and unchained, and a NUL separates label from data.
 # ---------------------------------------------------------------------------
 
 def sha1_prf(key: bytes, label: bytes, data: bytes, out_len: int) -> bytes:
-    """P_hash(SHA-1) per RFC 2246 section 5.
+    """IEEE 802.11i pseudo-random function PRF-X (SHA-1).
 
-    ``seed = label || data``; ``A(1) = HMAC-SHA1(key, seed)``;
-    ``A(i+1) = HMAC-SHA1(key, A(i))``; output block i is
-    ``HMAC-SHA1(key, A(i) || label || data)`` — every block appends the
-    full label||data — concatenated and truncated to ``out_len`` octets.
+    ``R = HMAC-SHA1(key, label || 0x00 || data || counter)`` concatenated
+    for ``counter = 0, 1, 2, ...`` (a single octet, wrapping at 256 like
+    hostap's ``u8 counter``), truncated to ``out_len`` octets.  The NUL
+    between label and data is part of the definition (hostap folds it into
+    ``label_len`` via ``os_strlen(label) + 1``); omitting it — or chaining
+    the accumulator the way TLS P_hash does — yields a plausible-looking
+    keystream that no access point agrees with.
     """
     if out_len <= 0:
         raise CryptoError("out_len must be positive")
-    seed = label + data
-    a = hmac.new(key, seed, "sha1").digest()
+    prefix = label + b"\x00" + data
     out = bytearray()
+    counter = 0
     while len(out) < out_len:
-        out += hmac.new(key, a + seed, "sha1").digest()
-        a = hmac.new(key, a, "sha1").digest()
+        out += hmac.new(key, prefix + bytes([counter]), "sha1").digest()
+        counter = (counter + 1) & 0xFF
     return bytes(out[:out_len])
 
 

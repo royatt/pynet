@@ -2,7 +2,8 @@
 
 Cross-checks: PMK against the stdlib :mod:`hashlib` PBKDF2, PTK/GTK/PMKID
 against independent stdlib :mod:`hmac` reference implementations of the
-RFC 2246 PRF, and the IE/KDE builders against byte-exact golden layouts.
+IEEE 802.11i PRF-X, and the IE/KDE builders against byte-exact golden
+layouts.
 """
 import hashlib
 import hmac
@@ -28,13 +29,17 @@ SNONCE = b"\xbb" * 32
 
 
 def _reference_prf(key: bytes, label: bytes, data: bytes, n: int) -> bytes:
-    """Independent stdlib-HMAC RFC 2246 P_hash reference."""
-    seed = label + data
-    a = hmac.new(key, seed, "sha1").digest()
+    """Independent stdlib-HMAC IEEE 802.11i PRF-X reference.
+
+    ``R = HMAC-SHA1(key, label || 0x00 || data || counter)`` for
+    ``counter = 0, 1, 2, ...``, truncated to ``n`` octets.
+    """
+    prefix = label + b"\x00" + data
     out = b""
+    counter = 0
     while len(out) < n:
-        out += hmac.new(key, a + seed, "sha1").digest()
-        a = hmac.new(key, a, "sha1").digest()
+        out += hmac.new(key, prefix + bytes([counter]), "sha1").digest()
+        counter = (counter + 1) & 0xFF
     return out[:n]
 
 
