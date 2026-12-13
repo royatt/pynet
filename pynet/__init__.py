@@ -15,7 +15,9 @@ from .firewall_client import FirewallClient
 from .headers import (
     EtherIPHeader,
     EthernetFrame,
+    GREHeader,
     HeaderPipeline,
+    L2TPHeader,
     PPPoEHeader,
     VlanTag,
 )
@@ -35,6 +37,8 @@ __all__ = [
     'VlanTag',
     'PPPoEHeader',
     'EtherIPHeader',
+    'GREHeader',
+    'L2TPHeader',
     'HeaderPipeline',
     'FirewallClient',
     'MockFirewall',
