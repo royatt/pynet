@@ -2,14 +2,30 @@
 import struct
 
 from ..errors import FrameError
+from .ethertypes import (
+    ETHERTYPE_ARP,
+    ETHERTYPE_IPV4,
+    ETHERTYPE_IPV6,
+    ETHERTYPE_PPPOE_DISCOVERY,
+    ETHERTYPE_PPPOE_SESSION,
+    ETHERTYPE_QINQ,
+    ETHERTYPE_VLAN,
+)
 
-ETHERTYPE_IPV4 = 0x0800
-ETHERTYPE_ARP = 0x0806
-ETHERTYPE_VLAN = 0x8100
-ETHERTYPE_QINQ = 0x88A8
-ETHERTYPE_PPPOE_SESSION = 0x8864
-ETHERTYPE_PPPOE_DISCOVERY = 0x8863
-ETHERTYPE_IPV6 = 0x86DD
+# Re-exported for backward compatibility; the canonical definitions live in
+# pynet.headers.ethertypes.
+__all__ = [
+    'EthernetFrame',
+    'mac_to_bytes',
+    'bytes_to_mac',
+    'ETHERTYPE_IPV4',
+    'ETHERTYPE_ARP',
+    'ETHERTYPE_VLAN',
+    'ETHERTYPE_QINQ',
+    'ETHERTYPE_PPPOE_DISCOVERY',
+    'ETHERTYPE_PPPOE_SESSION',
+    'ETHERTYPE_IPV6',
+]
 
 def mac_to_bytes(mac_str: str) -> bytes:
     """Convert '02:00:00:00:00:01' to 6 bytes."""

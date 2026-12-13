@@ -18,8 +18,14 @@ from .headers import (
     GREHeader,
     HeaderPipeline,
     L2TPHeader,
+    LacpDU,
+    LlcSnapHeader,
+    LldpTlv,
+    MacControlFrame,
+    MplsLabel,
     PPPoEHeader,
     VlanTag,
+    ethertype_name,
 )
 from .hooks import HookRegistry
 from .mock_firewall import MockFirewall
@@ -39,6 +45,12 @@ __all__ = [
     'EtherIPHeader',
     'GREHeader',
     'L2TPHeader',
+    'LlcSnapHeader',
+    'MplsLabel',
+    'LacpDU',
+    'LldpTlv',
+    'MacControlFrame',
+    'ethertype_name',
     'HeaderPipeline',
     'FirewallClient',
     'MockFirewall',

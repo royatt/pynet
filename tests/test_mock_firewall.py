@@ -4,6 +4,7 @@ import uuid
 
 import pytest
 
+from pynet.errors import FrameError
 from pynet.firewall_client import FirewallClient
 from pynet.headers import EthernetFrame, VlanTag, apply_vlan_tags
 from pynet.mock_firewall import MockFirewall
@@ -160,3 +161,45 @@ def test_dgram_mode_verdicts_and_echo(socket_path):
             assert echoed == frame_ack
 
         assert fw.error is None
+
+# --- _frame_length unit tests (obscure EtherType framing) -------------------
+
+def _arp_frame() -> bytes:
+    """RFC 826 ARP request over Ethernet: 8-octet header + 2x(hln+pln)."""
+    arp = (b"\x00\x01\x08\x00\x06\x04\x00\x01"          # hrd, pro, hln, pln, op
+           + b"\x02\x00\x00\x00\x00\x01" + b"\x0a\x00\x00\x01"   # sha, spa
+           + b"\x00\x00\x00\x00\x00\x00" + b"\x0a\x00\x00\x02")  # tha, tpa
+    return EthernetFrame(ethertype=0x0806, payload=arp).pack()
+
+def test_frame_length_arp_and_rarp():
+    frame = _arp_frame()
+    assert len(frame) == 42  # 14 + 8 + 2*(6+4)
+    assert MockFirewall._frame_length(frame) == len(frame)
+    # RARP shares the ARP layout (RFC 903).
+    rarp = EthernetFrame(ethertype=0x8035, payload=frame[14:]).pack()
+    assert MockFirewall._frame_length(rarp) == len(rarp)
+
+def test_frame_length_vlan_plus_arp():
+    frame = apply_vlan_tags(_arp_frame(), [VlanTag(vid=100)])
+    assert MockFirewall._frame_length(frame) == len(frame)
+
+def test_frame_length_llc_snap_length_field():
+    """802.3 frame: the type/length field (<= 1500) is the LLC+payload
+    length, so the frame end is decidable without knowing the protocol."""
+    from pynet.headers import build_llc_snap
+    snap = build_llc_snap(0x8809, b"L" * 10)  # 8 SNAP + 10 payload = 18
+    frame = EthernetFrame(ethertype=18, payload=snap).pack()
+    assert len(frame) == 32
+    assert MockFirewall._frame_length(frame) == len(frame)
+
+def test_frame_length_mac_control_pause():
+    from pynet.headers import build_pause_frame
+    frame = build_pause_frame(0x0050)
+    assert len(frame) == 18  # 14 + 2 opcode + 2 quantum
+    assert MockFirewall._frame_length(frame) == len(frame)
+
+def test_frame_length_unframeable_ethertype():
+    """Variable-length protocols (MPLS here) carry no in-frame length."""
+    frame = EthernetFrame(ethertype=0x8847, payload=b"\x00" * 8).pack()
+    with pytest.raises(FrameError, match="cannot frame ethertype"):
+        MockFirewall._frame_length(frame)

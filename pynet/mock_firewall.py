@@ -7,12 +7,26 @@ from types import TracebackType
 from typing import Dict, Optional, Set, Tuple, Type
 
 from .errors import ConfigError, FrameError
+from .headers.ethertypes import (
+    ETHERTYPE_ARP,
+    ETHERTYPE_IPV4,
+    ETHERTYPE_IPV6,
+    ETHERTYPE_MAC_CONTROL,
+    ETHERTYPE_PPPOE_SESSION,
+    ETHERTYPE_QINQ,
+    ETHERTYPE_RARP,
+    ETHERTYPE_VLAN,
+)
+from .headers.mac_control import MAC_CONTROL_PAUSE
 
-_ETHERTYPE_IPV4 = 0x0800
-_ETHERTYPE_IPV6 = 0x86DD
-_ETHERTYPE_VLAN = 0x8100
-_ETHERTYPE_QINQ = 0x88A8
-_ETHERTYPE_PPPOE_SESSION = 0x8864
+_ETHERTYPE_IPV4 = ETHERTYPE_IPV4
+_ETHERTYPE_IPV6 = ETHERTYPE_IPV6
+_ETHERTYPE_VLAN = ETHERTYPE_VLAN
+_ETHERTYPE_QINQ = ETHERTYPE_QINQ
+_ETHERTYPE_PPPOE_SESSION = ETHERTYPE_PPPOE_SESSION
+_ETHERTYPE_ARP = ETHERTYPE_ARP
+_ETHERTYPE_RARP = ETHERTYPE_RARP
+_ETHERTYPE_MAC_CONTROL = ETHERTYPE_MAC_CONTROL
 
 _TcpTuple = Tuple[str, int, str, int, bool, bool]
 
@@ -61,8 +75,11 @@ class MockFirewall:
         or -1 if not enough bytes are buffered yet to decide.
 
         Understands exactly the encodings pynet produces: plain Ethernet,
-        802.1Q/Q-in-Q VLAN tag chains, PPPoE sessions, IPv4 and IPv6.
-        Raises FrameError on an ethertype it cannot frame.
+        802.1Q/Q-in-Q VLAN tag chains, PPPoE sessions, IPv4, IPv6, ARP and
+        RARP (RFC 826 / RFC 903), 802.3 length-framed (LLC/SNAP) frames, and
+        802.3 MAC Control PAUSE.  Variable-length protocols (MPLS, Slow
+        Protocols, CFM, LLDP, ...) carry no in-frame length and still raise
+        FrameError.
         """
         if len(data) < 14:
             return -1
@@ -73,6 +90,32 @@ class MockFirewall:
                 return -1
             ethertype = struct.unpack('!H', data[off + 2:off + 4])[0]
             off += 4
+
+        # 802.3 length-framed frame: a type/length field <= 1500 is the
+        # LLC+payload length, not an EtherType (IEEE 802.3 / RFC 1042).
+        # `off` already points past the length field, at the LLC header.
+        if ethertype <= 0x05DC:
+            return off + ethertype
+
+        if ethertype in (_ETHERTYPE_ARP, _ETHERTYPE_RARP):
+            # RFC 826 / RFC 903: 8-octet header, then hln + pln octets for
+            # each of the sender and target address pairs.
+            if len(data) < off + 6:
+                return -1
+            hln, pln = data[off + 4], data[off + 5]
+            if hln > 32 or pln > 32:
+                raise FrameError(
+                    f"MockFirewall: bogus ARP/RARP address lengths {hln}/{pln}")
+            return off + 8 + 2 * (hln + pln)
+
+        if ethertype == _ETHERTYPE_MAC_CONTROL:
+            if len(data) < off + 2:
+                return -1
+            opcode, = struct.unpack('!H', data[off:off + 2])
+            if opcode != MAC_CONTROL_PAUSE:
+                raise FrameError(
+                    f"MockFirewall: cannot frame MAC Control opcode 0x{opcode:04x}")
+            return off + 4  # opcode + 2-octet pause quantum
 
         if ethertype == _ETHERTYPE_IPV4:
             if len(data) < off + 4:
